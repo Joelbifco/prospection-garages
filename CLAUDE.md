@@ -133,3 +133,31 @@ dans les campagnes. Tourne **sur le serveur**, hors de l'app, dans `/root/moisso
 - **Règles à ne pas défaire** : seulement un courriel du domaine du site ou d'une messagerie grand public (jamais l'adresse de l'agence web) ; une adresse par entreprise ; jamais d'organisme public ; jamais un site qui affiche « pas de sollicitation » ; le robot se présente (`BifcoProspection/1.0`) et obéit à robots.txt ; la note du contact garde la page d'origine du courriel.
 - **Sources écartées exprès** (conditions qui interdisent la collecte ou l'usage commercial, ou robots.txt qui bloque) : Pages Jaunes, Uni-Pro, Point S, NAPA, CAA-Québec, Registre des entreprises (licence non commerciale). Ne pas les ajouter comme graines.
 - Le vrai plafond n'est plus les contacts mais **les boîtes d'envoi** (~290 courriels par jour ouvrable).
+
+## Boîtes de renfort (plusieurs boîtes d'envoi) — depuis le 26 nov. 2026
+Demande de Joel : monter le volume en roulant des lots de boîtes (un lot en
+réchauffement pendant que les autres envoient). Une campagne garde sa boîte
+**principale** ; en plus, un **bassin de boîtes de renfort** est partagé par toutes
+les campagnes (`data/boites-renfort.json`, hors dépôt, contient les mots de passe).
+
+- **Envoi** : `runRenfortOnce`, phase 1b du passage automatique, après le lot normal.
+  Une fois par jour et par boîte, en semaine, dès 8 h. Chaque boîte vide son quota
+  dans la campagne active qui a le plus de contacts neufs (jusqu'à 3 campagnes), puis
+  relance ses propres contacts.
+- **Quota** : 10/jour la 1re semaine dans l'app, 20 la 2e, puis le palier de la boîte
+  (30 → 50), comme les boîtes principales (`capRenfort`).
+- **Un contact garde la boîte qui l'a joint** : champ `boite` sur chaque envoi
+  (absent = boîte principale, pour tous les envois d'avant). C'est elle qui relance
+  (`ciblesRelances`) et c'est dans sa boîte de réception qu'on lit la réponse
+  (`checkRepliesRenfort`, toutes les 30 min, décalé de 15 min des boîtes principales).
+- **Erreur fatale** (mot de passe refusé, compte bloqué) : la **boîte** se met en
+  pause et une alerte part ; la campagne continue.
+- **Interface** : Réglages → « 📮 Boîtes de renfort ». Import du fichier d'export
+  (CSV, colonnes SMTP reconnues) ou lignes « adresse, mot de passe » ; test des
+  connexions ; pause / reprendre / retirer. Les mots de passe ne ressortent jamais.
+- **API** : `GET /api/renfort`, `POST /api/renfort/import|tester|lancer|etat`.
+- **Ne pas défaire** : `countSentToday(sends, boite, principale)` — le quota de la
+  boîte principale ne compte plus les envois des boîtes de renfort.
+- Testé le 26 nov. sur une copie isolée du serveur avec un faux serveur de courriel
+  (import, répartition, relances par boîte, pause sur erreur). **Pas testé** : la
+  lecture IMAP des réponses d'une boîte de renfort (il faut une vraie boîte).

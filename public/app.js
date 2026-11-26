@@ -1163,7 +1163,7 @@ async function loadRenfort() {
   resume.className = 'status done';
   resume.innerHTML = `<b>${boites.length}</b> boîte(s) · quota du jour : <b>${d.quotaTotal}</b> courriels · envoyés aujourd'hui : <b>${envoyes}</b>`;
   $('#renfort-liste').innerHTML =
-    '<table class="table"><thead><tr><th>Boîte</th><th>Depuis</th><th>Quota/jour</th><th>Aujourd\'hui</th><th>État</th><th></th></tr></thead><tbody>' +
+    '<div class="table-wrap"><table><thead><tr><th>Boîte</th><th>Depuis</th><th>Quota/jour</th><th>Aujourd\'hui</th><th>État</th><th></th></tr></thead><tbody>' +
     boites
       .map((b) => {
         const etat = b.pause
@@ -1178,7 +1178,7 @@ async function loadRenfort() {
           `<button class="ghost small" data-renfort="retirer" data-user="${esc(b.user)}">Retirer</button></td></tr>`;
       })
       .join('') +
-    '</tbody></table>';
+    '</tbody></table></div>';
 }
 
 $('#renfort-fichier').addEventListener('change', async (e) => {
