@@ -876,11 +876,17 @@ function rampCap(day) {
   else cap = PLAFOND_WARMUP; // semaine 3 et au-delà
   return Math.min(cap, PLAFOND_WARMUP);
 }
-function countSentToday(sends) {
+// Boîte qui a fait un envoi. Les envois d'avant les boîtes de renfort (nov. 2026)
+// n'ont pas de champ `boite` : ils viennent de la boîte principale de la campagne.
+const boiteDuSend = (s, principale) => String(s.boite || principale || '').trim().toLowerCase();
+// Envois réussis aujourd'hui. Avec `boite`, seulement ceux de cette boîte-là.
+function countSentToday(sends, boite, principale) {
   const start = startOfTodayMs();
   let n = 0;
   for (const s of sends) {
-    if (s.status === 'ok' && new Date(s.at).getTime() >= start) n++;
+    if (s.status !== 'ok' || new Date(s.at).getTime() < start) continue;
+    if (boite && boiteDuSend(s, principale) !== boite) continue;
+    n++;
   }
   return n;
 }
@@ -897,10 +903,125 @@ async function envoyesAujParBoite(boite, sauf) {
   for (const c of CAMPAIGNS) {
     if (c.id === sauf) continue;
     const s = await campaignCtx.run(c.id, () => load('settings'));
-    if (String(s.smtp?.user || '').trim().toLowerCase() !== boite) continue;
-    n += countSentToday(await campaignCtx.run(c.id, () => load('sends')));
+    const principale = String(s.smtp?.user || '').trim().toLowerCase();
+    n += countSentToday(await campaignCtx.run(c.id, () => load('sends')), boite, principale);
   }
   return n;
+}
+
+// ---------------------------------------------------------------------------
+//  BOÎTES DE RENFORT (nov. 2026, demande de Joel : monter le volume en roulant
+//  des lots de boîtes). Un BASSIN de boîtes partagé par toutes les campagnes,
+//  en plus de la boîte principale de chacune. Chaque jour, après le lot normal,
+//  chaque boîte de renfort envoie son quota là où il reste le plus de contacts
+//  neufs. Le contact garde la boîte qui l'a joint : c'est elle qui le relance et
+//  c'est dans sa boîte de réception qu'on lit sa réponse.
+//  Fichier HORS DÉPÔT (mots de passe) : data/boites-renfort.json
+//    { boites: [{ user, pass, depuis, dernierLot, pause, host?, port?, secure?, imapHost?, imapPort? }] }
+// ---------------------------------------------------------------------------
+const RENFORT_FILE = path.join(DATA_DIR, 'boites-renfort.json');
+function lireRenfort() {
+  try {
+    const j = JSON.parse(readFileSync(RENFORT_FILE, 'utf8'));
+    return j && Array.isArray(j.boites) ? j : { boites: [] };
+  } catch { return { boites: [] }; }
+}
+function ecrireRenfort(j) {
+  const tmp = RENFORT_FILE + '.tmp';
+  writeFileSync(tmp, JSON.stringify(j, null, 2));
+  renameSync(tmp, RENFORT_FILE);
+}
+// Met à jour UNE boîte du bassin en relisant le fichier (un import peut arriver entre-temps).
+function majRenfort(user, champs) {
+  const j = lireRenfort();
+  const b = j.boites.find((x) => String(x.user).trim().toLowerCase() === user);
+  if (!b) return;
+  Object.assign(b, champs);
+  ecrireRenfort(j);
+}
+// Quota du jour d'une boîte de renfort : même prudence que les campagnes
+// (10/jour la 1re semaine, 20 la 2e, puis le palier de la boîte, 30 → 50).
+function capRenfort(b) {
+  const debut = new Date((b.depuis || todayStr()) + 'T00:00:00').getTime();
+  const jour = Math.max(0, Math.round((startOfTodayMs() - debut) / 86400000));
+  return jour < 14 ? rampCap(jour) : palierBoite(b.user);
+}
+// Envois réussis aujourd'hui, par boîte, toutes campagnes confondues (une seule lecture).
+async function envoyesAujParBoites() {
+  const debut = startOfTodayMs();
+  const n = new Map();
+  for (const c of CAMPAIGNS) {
+    const s = await campaignCtx.run(c.id, () => load('settings'));
+    const principale = String(s.smtp?.user || '').trim().toLowerCase();
+    for (const x of await campaignCtx.run(c.id, () => load('sends'))) {
+      if (x.status !== 'ok' || new Date(x.at).getTime() < debut) continue;
+      const b = boiteDuSend(x, principale);
+      n.set(b, (n.get(b) || 0) + 1);
+    }
+  }
+  return n;
+}
+// Lit un fichier d'export de boîtes (CSV de Mailforge ou liste « adresse, mot de passe »).
+// Tolérant : séparateur virgule / point-virgule / tabulation, avec ou sans ligne d'en-tête.
+function lireExportBoites(texte) {
+  const lignes = String(texte || '').replace(/^﻿/, '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lignes.length) return [];
+  const sep = [',', ';', '\t'].sort((a, b) => lignes[0].split(b).length - lignes[0].split(a).length)[0];
+  const couper = (l) => {
+    const out = [];
+    let cur = '';
+    let q = false;
+    for (let i = 0; i < l.length; i++) {
+      const ch = l[i];
+      if (q) {
+        if (ch === '"') { if (l[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === sep) { out.push(cur.trim()); cur = ''; } else cur += ch;
+    }
+    out.push(cur.trim());
+    return out;
+  };
+  const tete = couper(lignes[0]).map((h) => h.toLowerCase());
+  const aTete = !tete.some((h) => h.includes('@'));
+  const col = (...res) => {
+    for (const re of res) {
+      const i = tete.findIndex((h) => re.test(h));
+      if (i >= 0) return i;
+    }
+    return -1;
+  };
+  const boites = [];
+  const ajouter = (user, pass, extra = {}) => {
+    user = String(user || '').trim().toLowerCase();
+    pass = String(pass || '');
+    if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(user) || !pass) return;
+    if (boites.some((b) => b.user === user)) return;
+    const b = { user, pass };
+    if (extra.host) { b.host = extra.host; b.port = Number(extra.port) || 587; b.secure = b.port === 465; }
+    if (extra.imapHost) { b.imapHost = extra.imapHost; b.imapPort = Number(extra.imapPort) || 993; }
+    boites.push(b);
+  };
+  if (aTete) {
+    const iUser = col(/smtp.*(user|login|email)/, /^(email|e-mail|courriel|adresse|username|user|login|mailbox)/, /email|user/);
+    const iPass = col(/smtp.*pass/, /^(pass|password|mot de passe|mdp)/, /pass/);
+    const iHost = col(/smtp.*(host|server|serveur)/);
+    const iPort = col(/smtp.*port/);
+    const iImapHost = col(/imap.*(host|server|serveur)/);
+    const iImapPort = col(/imap.*port/);
+    if (iUser < 0 || iPass < 0) return [];
+    for (const l of lignes.slice(1)) {
+      const c = couper(l);
+      ajouter(c[iUser], c[iPass], { host: iHost >= 0 ? c[iHost] : '', port: iPort >= 0 ? c[iPort] : '', imapHost: iImapHost >= 0 ? c[iImapHost] : '', imapPort: iImapPort >= 0 ? c[iImapPort] : '' });
+    }
+  } else {
+    for (const l of lignes) {
+      let c = couper(l).filter(Boolean);
+      if (c.length < 2) c = l.split(/\s+/).filter(Boolean);
+      const i = c.findIndex((x) => x.includes('@'));
+      if (i >= 0) ajouter(c[i], c[i + 1]);
+    }
+  }
+  return boites;
 }
 
 // ---------------------------------------------------------------------------
@@ -932,16 +1053,17 @@ async function santeBoite(boite) {
   let ok = 0, rebonds = 0, fatales = 0;
   for (const c of CAMPAIGNS) {
     const s = await campaignCtx.run(c.id, () => load('settings'));
-    if (String(s.smtp?.user || '').trim().toLowerCase() !== boite) continue;
+    const principale = String(s.smtp?.user || '').trim().toLowerCase();
     const sends = await campaignCtx.run(c.id, () => load('sends'));
     for (const x of sends) {
       if (new Date(x.at).getTime() < depuis) continue;
+      if (boiteDuSend(x, principale) !== boite) continue; // envoi d'une autre boîte (principale ou renfort)
       if (x.status === 'ok') ok++;
       else if (isFatalSmtpError(x.error)) fatales++;
       else if (DESTINATAIRE_REFUSE_RE.test(String(x.error || ''))) rebonds++;
     }
     const bounces = await campaignCtx.run(c.id, () => load('bounces'));
-    rebonds += bounces.filter((b) => new Date(b.date).getTime() >= depuis).length;
+    rebonds += bounces.filter((b) => new Date(b.date).getTime() >= depuis && String(b.boite || principale).toLowerCase() === boite).length;
   }
   return { ok, rebonds, fatales, taux: ok ? rebonds / ok : 0 };
 }
@@ -955,6 +1077,11 @@ async function evaluerPaliers() {
     const s = await campaignCtx.run(c.id, () => load('settings'));
     const b = String(s.smtp?.user || '').trim().toLowerCase();
     if (b) boites.set(b, [...(boites.get(b) || []), c]);
+  }
+  // Les boîtes de renfort montent et redescendent par paliers comme les autres.
+  for (const r of lireRenfort().boites) {
+    const b = String(r.user || '').trim().toLowerCase();
+    if (b && !boites.has(b)) boites.set(b, [CAMPAIGNS[0]]);
   }
   for (const [b, camps] of boites) {
     const e = etat[b] || (etat[b] = { palier: PALIER_MIN, depuis: todayStr() });
@@ -983,7 +1110,9 @@ async function evaluerPaliers() {
 
 function warmupInfo(settings, sends) {
   const w = settings.warmup || {};
-  const usedToday = countSentToday(sends);
+  // Seulement les envois de la boîte PRINCIPALE : ceux des boîtes de renfort ont leur propre quota.
+  const principale = String(settings.smtp?.user || '').trim().toLowerCase();
+  const usedToday = countSentToday(sends, principale, principale);
   if (!w.enabled) {
     return { enabled: false, cap: Infinity, usedToday, remaining: Infinity, day: 0 };
   }
@@ -1501,6 +1630,7 @@ async function deliverToContacts(settings, tpl, targets, sends, contacts) {
       status: 'ok',
       error: '',
       at: new Date().toISOString(),
+      boite: String(settings.smtp?.user || '').trim().toLowerCase(), // boîte qui envoie (principale ou renfort)
     };
     // Envoi avec REPRISE automatique : si ça échoue (ex. petit blip du tunnel
     // relais SIMA), on réessaie jusqu'à 3 fois avec une courte pause avant
@@ -1558,6 +1688,150 @@ async function deliverToContacts(settings, tpl, targets, sends, contacts) {
 let autoBusy = false;
 
 // --- Phase 1 : ENVOI du lot quotidien (nouveaux + relances) ----------------
+// Contacts à relancer, les plus anciens d'abord. Avec `boite`, seulement ceux
+// dont le DERNIER courriel est parti de cette boîte (une relance vient toujours
+// du même expéditeur que le premier courriel).
+function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
+  const relTpls = templates.filter((t) => /relance/i.test(t.name || ''));
+  if (!relTpls.length) return [];
+  const delaiMs = Math.max(0, Number(auto.relanceDelaiJours ?? 3)) * 86400000;
+  const now = Date.now();
+  const finis = new Set(['nouveau', 'répondu', 'invalide', 'partenaire']);
+  const parContact = new Map();
+  for (const s of sends) {
+    if (s.status !== 'ok' || !s.contactId) continue;
+    if (!parContact.has(s.contactId)) parContact.set(s.contactId, []);
+    parContact.get(s.contactId).push(s);
+  }
+  const cibles = [];
+  for (const c of contacts) {
+    if (!c.email || finis.has(c.status)) continue; // pas contacté, ou terminé
+    const envois = parContact.get(c.id) || [];
+    const nb = envois.length;
+    if (nb < 1 || nb > relTpls.length) continue; // 0 = pas contacté ; trop = relances finies
+    const relTpl = relTpls[nb - 1]; // 1 courriel reçu → 1re relance, etc.
+    if (!relTpl || envois.some((s) => s.templateId === relTpl.id)) continue;
+    let der = envois[0];
+    for (const s of envois) if (new Date(s.at).getTime() > new Date(der.at).getTime()) der = s;
+    const dernier = new Date(der.at).getTime();
+    if (now - dernier < delaiMs) continue; // trop tôt pour relancer ce contact
+    if (boite && boiteDuSend(der, principale) !== boite) continue; // joint par une autre boîte
+    cibles.push({ c, relTpl, dernier });
+  }
+  cibles.sort((a, b) => a.dernier - b.dernier);
+  return cibles;
+}
+
+// Une boîte de RENFORT envoie pour la campagne courante : contacts neufs, ou
+// (mode « relances ») les relances des contacts qu'elle a elle-même joints.
+// Mêmes modèles, même signature, mêmes vérifications que la boîte principale ;
+// seuls l'expéditeur et le compte SMTP changent.
+async function envoyerParRenfort(b, max, relancesSeulement = false) {
+  const settings = await load('settings');
+  const auto = settings.auto || {};
+  const templates = await load('templates');
+  const tpl = templates.find((t) => t.id === auto.templateId) || templates[0];
+  if (!tpl || max <= 0) return { ok: 0, tentes: 0, fatal: '' };
+  const contacts = await load('contacts');
+  const sends = await load('sends');
+  const user = String(b.user).trim().toLowerCase();
+  const principale = String(settings.smtp?.user || '').trim().toLowerCase();
+  const sb = {
+    ...settings,
+    smtp: { ...settings.smtp, user: b.user, pass: b.pass, ...(b.host ? { host: b.host, port: Number(b.port) || 587, secure: !!b.secure } : {}) },
+    from: { ...settings.from, email: b.user },
+  };
+  let ok = 0, tentes = 0, fatal = '', touche = false;
+  if (!relancesSeulement) {
+    const cibles = contacts.filter((c) => c.email && c.status === 'nouveau' && c.segment !== 'desabonne').slice(0, max);
+    if (cibles.length) {
+      touche = true;
+      const out = await deliverToContacts(sb, tpl, cibles, sends, contacts);
+      ok += out.results.filter((r) => r.status === 'ok').length;
+      tentes += out.results.length - (out.rejetes || 0);
+      fatal = out.fatal || '';
+    }
+  } else {
+    const parTpl = new Map();
+    for (const x of ciblesRelances(contacts, sends, templates, auto, user, principale).slice(0, max)) {
+      if (!parTpl.has(x.relTpl.id)) parTpl.set(x.relTpl.id, { tpl: x.relTpl, cs: [] });
+      parTpl.get(x.relTpl.id).cs.push(x.c);
+    }
+    for (const grp of parTpl.values()) {
+      touche = true;
+      const out = await deliverToContacts(sb, grp.tpl, grp.cs, sends, contacts);
+      ok += out.results.filter((r) => r.status === 'ok').length;
+      tentes += out.results.length - (out.rejetes || 0);
+      if (out.fatal) { fatal = out.fatal; break; }
+    }
+  }
+  if (touche) {
+    await save('sends', sends);
+    await save('contacts', contacts);
+  }
+  return { ok, tentes, fatal };
+}
+
+// Lot quotidien des boîtes de RENFORT (après le lot normal des campagnes, dans
+// le même passage). Une fois par jour et par boîte, en semaine, à partir de 8 h.
+// Chaque boîte vide son quota dans la campagne active qui a le plus de contacts
+// neufs, puis relance ses propres contacts s'il lui reste du quota.
+// Une erreur fatale (compte bloqué, mot de passe refusé) met LA BOÎTE en pause,
+// pas la campagne.
+async function runRenfortOnce() {
+  const actives = lireRenfort().boites.filter((b) => b.user && b.pass && !b.pause && b.dernierLot !== todayStr());
+  if (!actives.length) return { skipped: 'rien-a-faire' };
+  const now = new Date();
+  if (now.getDay() === 0 || now.getDay() === 6) return { skipped: 'weekend' };
+  if (now.getHours() < 8) return { skipped: 'before-hour' };
+  // Campagnes qui ont fait leur lot aujourd'hui (donc actives, pas en pause).
+  const enMarche = [];
+  for (const c of CAMPAIGNS) {
+    const a = (await campaignCtx.run(c.id, () => load('settings'))).auto || {};
+    if (a.enabled && !a.findOnly && a.lastSendDate === todayStr()) enMarche.push(c);
+  }
+  if (!enMarche.length) return { skipped: 'aucune-campagne-partie' };
+  const bilan = { boites: 0, envoyes: 0, relances: 0, pauses: 0 };
+  for (const b of actives) {
+    const user = String(b.user).trim().toLowerCase();
+    let reste = Math.max(0, capRenfort(b) - (await envoyesAujParBoite(user, null)));
+    let envoyes = 0, relances = 0, fatal = '';
+    for (let tour = 0; tour < 3 && reste > 0 && !fatal; tour++) {
+      let cible = null;
+      for (const c of enMarche) {
+        const cs = await campaignCtx.run(c.id, () => load('contacts'));
+        const n = cs.filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').length;
+        if (n > 0 && (!cible || n > cible.n)) cible = { c, n };
+      }
+      if (!cible) break;
+      const r = await campaignCtx.run(cible.c.id, () => envoyerParRenfort(b, reste));
+      envoyes += r.ok;
+      reste -= r.ok;
+      fatal = r.fatal || '';
+      if (!r.tentes) break; // rien d'envoyable dans cette campagne (adresses écartées) : on n'insiste pas
+    }
+    for (const c of enMarche) {
+      if (reste <= 0 || fatal) break;
+      const r = await campaignCtx.run(c.id, () => envoyerParRenfort(b, reste, true));
+      relances += r.ok;
+      reste -= r.ok;
+      fatal = r.fatal || '';
+    }
+    const champs = { dernierLot: todayStr(), dernierResultat: { le: todayStr(), envoyes, relances } };
+    if (fatal) {
+      champs.pause = { at: new Date().toISOString(), raison: fatal.slice(0, 200) };
+      bilan.pauses++;
+      console.log(`  ⏸️  Boîte de renfort ${user} mise en pause : ${fatal}`);
+      try { await notifyCampaignProblem(CAMPAIGNS[0], `La boîte de renfort ${user} est mise en pause : ${fatal}. Corrige-la puis clique « Reprendre » dans Réglages → Boîtes de renfort.`); } catch { /* alerte impossible */ }
+    }
+    majRenfort(user, champs);
+    bilan.boites++;
+    bilan.envoyes += envoyes;
+    bilan.relances += relances;
+  }
+  return bilan;
+}
+
 async function runSendOnce(force = false) {
   let settings = await load('settings');
   // REPRISE PLANIFIÉE : une campagne en pause (findOnly) peut porter une date
@@ -1597,16 +1871,18 @@ async function runSendOnce(force = false) {
   const contacts = await load('contacts');
   const sends = await load('sends');
   const wu = warmupInfo(settings, sends);
+  // Boîte PRINCIPALE de la campagne. Les envois des boîtes de renfort ne comptent
+  // pas dans son quota (elles ont le leur, voir runRenfortOnce).
+  const boite = String(settings.smtp?.user || '').trim().toLowerCase();
   let remaining = wu.enabled
     ? wu.remaining
-    : Math.max(0, quotaQuotidien(auto) - countSentToday(sends));
+    : Math.max(0, quotaQuotidien(auto) - countSentToday(sends, boite, boite));
   // Plafond PAR BOÎTE, toutes campagnes confondues : plusieurs campagnes peuvent
   // partager la même boîte d'envoi. Sans ce calcul, chacune envoyait ses 30 et
   // une même boîte atteignait 60 courriels par jour.
-  const boite = String(settings.smtp?.user || '').trim().toLowerCase();
   if (boite) {
     const parAutres = await envoyesAujParBoite(boite, currentCampaign());
-    remaining = Math.min(remaining, Math.max(0, palierBoite(boite) - parAutres - countSentToday(sends)));
+    remaining = Math.min(remaining, Math.max(0, palierBoite(boite) - parAutres - countSentToday(sends, boite, boite)));
   }
 
   // Jamais aux désabonnés : un contact « desabonne » est verrouillé en envoi,
@@ -1636,22 +1912,9 @@ async function runSendOnce(force = false) {
   if (resteQuota > 0 && !fatal) { // compte bloqué → pas de relances non plus
     const relTpls = templates.filter((t) => /relance/i.test(t.name || ''));
     if (relTpls.length) {
-      const delaiMs = Math.max(0, Number(auto.relanceDelaiJours ?? 3)) * 86400000;
-      const now = Date.now();
-      const finis = new Set(['nouveau', 'répondu', 'invalide', 'partenaire']);
-      const cibles = [];
-      for (const c of contacts) {
-        if (!c.email || finis.has(c.status)) continue; // pas contacté, ou terminé
-        const envois = sends.filter((s) => s.status === 'ok' && s.contactId === c.id);
-        const nb = envois.length;
-        if (nb < 1 || nb > relTpls.length) continue; // 0 = pas contacté ; trop = relances finies
-        const relTpl = relTpls[nb - 1]; // 1 courriel reçu → 1re relance, etc.
-        if (!relTpl || envois.some((s) => s.templateId === relTpl.id)) continue;
-        const dernier = Math.max(...envois.map((s) => new Date(s.at).getTime()));
-        if (now - dernier < delaiMs) continue; // trop tôt pour relancer ce contact
-        cibles.push({ c, relTpl, dernier });
-      }
-      cibles.sort((a, b) => a.dernier - b.dernier); // les plus anciens d'abord
+      // Seulement les contacts que la boîte PRINCIPALE a joints : ceux d'une boîte
+      // de renfort sont relancés par elle (même expéditeur du début à la fin).
+      const cibles = ciblesRelances(contacts, sends, templates, auto, boite, boite);
       const parTpl = new Map();
       for (const x of cibles.slice(0, resteQuota)) {
         if (!parTpl.has(x.relTpl.id)) parTpl.set(x.relTpl.id, { tpl: x.relTpl, cs: [] });
@@ -2142,18 +2405,20 @@ async function tousLesLeads() {
 // ---------------------------------------------------------------------------
 //  Réponses : lire la boîte Gmail (IMAP) et repérer les garages qui ont répondu
 // ---------------------------------------------------------------------------
-async function checkReplies() {
+// `renfort` (facultatif) : lire la boîte de réception d'une boîte de RENFORT au
+// lieu de la boîte principale, pour les contacts de la campagne courante.
+async function checkReplies(renfort) {
   const settings = await load('settings');
   // Identifiants IMAP DISTINCTS du SMTP : quand l'envoi passe par un relais
   // (Brevo, boîtes dédiées…), l'identifiant SMTP n'est pas celui de la boîte où
   // arrivent les réponses. Repli sur le SMTP si le bloc IMAP est vide.
-  const user = (settings.imap?.user || '').trim() || settings.smtp?.user;
-  const pass = (settings.imap?.user || '').trim() ? settings.imap?.pass : settings.smtp?.pass;
+  const user = renfort ? renfort.user : (settings.imap?.user || '').trim() || settings.smtp?.user;
+  const pass = renfort ? renfort.pass : (settings.imap?.user || '').trim() ? settings.imap?.pass : settings.smtp?.pass;
   if (!user || !pass) throw new Error('Compte courriel non configuré (voir Réglages)');
   // Défaut Hostinger : les boîtes de Bifco sont chez Hostinger (relayées par le
   // tunnel SIMA, cf. /etc/hosts qui mappe imap.hostinger.com -> 127.0.0.1).
-  const host = settings.imap?.host || 'imap.hostinger.com';
-  const port = Number(settings.imap?.port) || 993;
+  const host = (renfort && renfort.imapHost) || settings.imap?.host || 'imap.hostinger.com';
+  const port = Number((renfort && renfort.imapPort) || settings.imap?.port) || 993;
 
   const client = new ImapFlow({ host, port, secure: true, auth: { user, pass }, logger: false });
   client.on('error', () => {}); // timeout/déconnexion IMAP : on ignore, ne pas planter
@@ -2309,6 +2574,7 @@ async function checkReplies() {
             name: hit.name || '',
             date: bc.env.date ? new Date(bc.env.date).toISOString() : new Date().toISOString(),
             messageId: bc.messageId,
+            boite: renfort ? String(renfort.user).trim().toLowerCase() : undefined, // rebond reçu par une boîte de renfort
           });
           const idx = contacts.findIndex((c) => c.id === hit.id);
           if (idx >= 0) contacts[idx].status = 'invalide';
@@ -3403,6 +3669,92 @@ async function handleApi(req, res, url) {
   if (p === '/api/boites' && method === 'GET') {
     return sendJSON(res, 200, { min: PALIER_MIN, max: PALIER_MAX, pas: PALIER_PAS, joursEntrePaliers: PALIER_JOURS, boites: lireBoites() });
   }
+
+  // --- Boîtes de RENFORT (bassin partagé par toutes les campagnes) ---
+  // Les mots de passe n'en ressortent jamais : seulement « présent / absent ».
+  if (p === '/api/renfort' && method === 'GET') {
+    const auj = await envoyesAujParBoites();
+    const boites = lireRenfort().boites.map((b) => {
+      const user = String(b.user).trim().toLowerCase();
+      return {
+        user,
+        depuis: b.depuis || '',
+        quotaJour: capRenfort(b),
+        envoyesAuj: auj.get(user) || 0,
+        dernierLot: b.dernierLot || '',
+        dernierResultat: b.dernierResultat || null,
+        pause: b.pause || null,
+        test: b.test || null,
+        motDePasse: !!b.pass,
+      };
+    });
+    return sendJSON(res, 200, { boites, quotaTotal: boites.filter((b) => !b.pause).reduce((t, b) => t + b.quotaJour, 0) });
+  }
+  if (p === '/api/renfort/import' && method === 'POST') {
+    const body = await readBody(req);
+    const lues = lireExportBoites(body.texte);
+    if (!lues.length) return sendJSON(res, 200, { ok: false, message: 'Aucune boîte reconnue. Il faut une adresse et un mot de passe par ligne (fichier d\'export, ou « adresse, mot de passe »).' });
+    const principales = new Set();
+    for (const c of CAMPAIGNS) {
+      const s = await campaignCtx.run(c.id, () => load('settings'));
+      const u = String(s.smtp?.user || '').trim().toLowerCase();
+      if (u) principales.add(u);
+    }
+    const j = lireRenfort();
+    let ajoutees = 0, misesAJour = 0;
+    const ignorees = [];
+    for (const b of lues) {
+      if (principales.has(b.user)) { ignorees.push(b.user); continue; } // déjà la boîte principale d'une campagne
+      const ex = j.boites.find((x) => String(x.user).trim().toLowerCase() === b.user);
+      if (ex) { Object.assign(ex, b); misesAJour++; }
+      else { j.boites.push({ ...b, depuis: todayStr() }); ajoutees++; }
+    }
+    ecrireRenfort(j);
+    return sendJSON(res, 200, { ok: true, lues: lues.length, ajoutees, misesAJour, ignorees });
+  }
+  // Tester la connexion d'une boîte (ou de toutes) : rien n'est envoyé.
+  if (p === '/api/renfort/tester' && method === 'POST') {
+    const body = await readBody(req);
+    const s = await load('settings');
+    const resultats = [];
+    for (const b of lireRenfort().boites) {
+      const user = String(b.user).trim().toLowerCase();
+      if (body.user && String(body.user).trim().toLowerCase() !== user) continue;
+      let ok = true, message = 'Connexion réussie';
+      try {
+        await makeTransport({ smtp: { ...s.smtp, user: b.user, pass: b.pass, ...(b.host ? { host: b.host, port: Number(b.port) || 587, secure: !!b.secure } : {}) } }).verify();
+      } catch (e) { ok = false; message = String(e && e.message).slice(0, 160); }
+      majRenfort(user, { test: { ok, message, le: new Date().toISOString() } });
+      resultats.push({ user, ok, message });
+    }
+    return sendJSON(res, 200, { ok: true, resultats });
+  }
+  // Lancer tout de suite le lot du jour des boîtes de renfort (mêmes garde-fous que
+  // le passage automatique : une fois par jour et par boîte, quotas, jours ouvrables).
+  if (p === '/api/renfort/lancer' && method === 'POST') {
+    if (tickBusy) return sendJSON(res, 200, { ok: false, message: 'Un envoi automatique est déjà en cours. Réessaie dans quelques minutes.' });
+    tickBusy = true;
+    tickSince = Date.now();
+    try {
+      return sendJSON(res, 200, { ok: true, resultat: await runRenfortOnce() });
+    } finally {
+      tickBusy = false;
+    }
+  }
+  // Mettre une boîte en pause / la reprendre / la retirer du bassin.
+  if (p === '/api/renfort/etat' && method === 'POST') {
+    const body = await readBody(req);
+    const user = String(body.user || '').trim().toLowerCase();
+    const j = lireRenfort();
+    const i = j.boites.findIndex((x) => String(x.user).trim().toLowerCase() === user);
+    if (i < 0) return sendJSON(res, 404, { error: 'Boîte introuvable' });
+    if (body.action === 'retirer') j.boites.splice(i, 1);
+    else if (body.action === 'pause') j.boites[i].pause = { at: new Date().toISOString(), raison: 'Mise en pause à la main' };
+    else if (body.action === 'reprendre') delete j.boites[i].pause;
+    else return sendJSON(res, 400, { error: 'Action inconnue' });
+    ecrireRenfort(j);
+    return sendJSON(res, 200, { ok: true });
+  }
   // Régler le budget Google sans redémarrer : { plafondMensuel, joursRemplissage }
   if (p === '/api/google-usage/plafond' && method === 'POST') {
     const body = await readBody(req);
@@ -4196,6 +4548,11 @@ async function autoTick() {
         if (r && !r.skipped) console.log(`  📧  [${camp.id}] Envoi :`, JSON.stringify(r));
       } catch (e) { console.log(`  ⚠️  [${camp.id}] Envoi échoué :`, e.message); }
     }
+    // Phase 1b — BOÎTES DE RENFORT : après le lot normal, une fois par jour et par boîte.
+    try {
+      const r = await runRenfortOnce();
+      if (r && !r.skipped) console.log('  📮  Boîtes de renfort :', JSON.stringify(r));
+    } catch (e) { console.log('  ⚠️  Boîtes de renfort échouées :', e.message); }
     // Phase 2 — RATISSAGE (séquentiel, lent). Les campagnes les plus À SEC passent
     // en premier : ce sont elles qui profitent de la part Google du jour.
     const reserve = new Map();
@@ -4248,6 +4605,38 @@ setTimeout(() => {
   );
 }, 30000);
 setInterval(() => forEachCampaign(() => checkReplies()), 30 * 60 * 1000);
+
+// Réponses reçues par les boîtes de RENFORT : toutes les 30 min, décalé de 15 min
+// par rapport aux boîtes principales (les deux écrivent dans les mêmes fichiers).
+// Une boîte n'est lue que pour les campagnes où elle a envoyé depuis 90 jours.
+let renfortRepliesBusy = false;
+async function checkRepliesRenfort() {
+  if (renfortRepliesBusy || tickBusy) return; // jamais pendant un lot d'envoi
+  const boites = lireRenfort().boites.filter((b) => b.user && b.pass);
+  if (!boites.length) return;
+  renfortRepliesBusy = true;
+  try {
+    const depuis = Date.now() - 90 * 86400000;
+    for (const camp of CAMPAIGNS) {
+      const sends = await campaignCtx.run(camp.id, () => load('sends'));
+      const utilisees = new Set();
+      for (const s of sends) if (s.boite && s.status === 'ok' && new Date(s.at).getTime() >= depuis) utilisees.add(s.boite);
+      for (const b of boites) {
+        if (!utilisees.has(String(b.user).trim().toLowerCase())) continue;
+        try {
+          const r = await campaignCtx.run(camp.id, () => checkReplies(b));
+          if (r && r.new > 0) console.log(`  💬  [${camp.id}] Réponses (renfort ${b.user}) : ${r.new} nouvelle(s)`);
+        } catch (e) { console.log(`  ⚠️  [${camp.id}] Réponses renfort ${b.user} :`, e.message); }
+      }
+    }
+  } finally {
+    renfortRepliesBusy = false;
+  }
+}
+setTimeout(() => {
+  checkRepliesRenfort().catch(() => {});
+  setInterval(() => checkRepliesRenfort().catch(() => {}), 30 * 60 * 1000);
+}, 15 * 60 * 1000);
 
 // Gardien de livraison : vérifie SPF/DKIM/DMARC/MX de chaque campagne au
 // démarrage (après 60 s) puis toutes les 12 h, et alerte par courriel sur

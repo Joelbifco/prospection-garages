@@ -458,6 +458,24 @@
         <p class="hint">Le courriel de test part vers ta propre adresse d'envoi et ne compte pas dans le réchauffement. Idéal pour vérifier que tout arrive en boîte de réception.</p>
         <div id="settings-status" class="status"></div>
       </div>
+
+      <!-- Boîtes de renfort : bassin partagé par TOUTES les campagnes -->
+      <div class="card" style="max-width:860px">
+        <h2>📮 Boîtes de renfort (toutes les campagnes)</h2>
+        <p class="hint">En plus de la boîte de chaque campagne, ces boîtes envoient chaque jour là où il reste le plus de contacts neufs. Une boîte neuve part à <b>10 courriels/jour</b> la 1<sup>re</sup> semaine, 20 la 2<sup>e</sup>, puis 30 à 50 selon sa santé. Elle relance ses propres contacts et on lit les réponses dans sa boîte de réception.</p>
+        <div id="renfort-resume" class="status"></div>
+        <div id="renfort-liste"></div>
+        <hr />
+        <h3>Ajouter des boîtes</h3>
+        <p class="hint">Dépose le <b>fichier d'export</b> des boîtes (Mailforge → exporter en CSV), ou colle une ligne par boîte : <code>adresse, mot de passe</code>. Les boîtes déjà utilisées par une campagne sont ignorées. Les mots de passe restent sur le serveur et ne sont plus jamais affichés.</p>
+        <input type="file" id="renfort-fichier" accept=".csv,.txt,text/csv,text/plain" />
+        <textarea id="renfort-texte" rows="4" placeholder="moteurs2@exemple.com, motdepasse&#10;moteurs3@exemple.com, motdepasse" autocomplete="off" spellcheck="false"></textarea>
+        <div class="row-btns">
+          <button id="btn-renfort-import" class="primary">Ajouter ces boîtes</button>
+          <button id="btn-renfort-tester" class="ghost">Tester toutes les connexions</button>
+        </div>
+        <div id="renfort-status" class="status"></div>
+      </div>
     </section>
   </main>
 

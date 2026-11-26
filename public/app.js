@@ -1148,8 +1148,80 @@ $('#btn-run-auto').addEventListener('click', async () => {
   }
 });
 
+// ================= BOÎTES DE RENFORT (bassin partagé) =================
+async function loadRenfort() {
+  const d = await api('/renfort');
+  const boites = d.boites || [];
+  const resume = $('#renfort-resume');
+  if (!boites.length) {
+    resume.className = 'status';
+    resume.textContent = 'Aucune boîte de renfort. Ajoute-en ci-dessous pour monter le volume.';
+    $('#renfort-liste').innerHTML = '';
+    return;
+  }
+  const envoyes = boites.reduce((t, b) => t + (b.envoyesAuj || 0), 0);
+  resume.className = 'status done';
+  resume.innerHTML = `<b>${boites.length}</b> boîte(s) · quota du jour : <b>${d.quotaTotal}</b> courriels · envoyés aujourd'hui : <b>${envoyes}</b>`;
+  $('#renfort-liste').innerHTML =
+    '<table class="table"><thead><tr><th>Boîte</th><th>Depuis</th><th>Quota/jour</th><th>Aujourd\'hui</th><th>État</th><th></th></tr></thead><tbody>' +
+    boites
+      .map((b) => {
+        const etat = b.pause
+          ? `⏸️ En pause — ${esc(b.pause.raison || '')}`
+          : b.test && !b.test.ok
+          ? `⚠️ ${esc(b.test.message)}`
+          : b.test && b.test.ok
+          ? '✅ Connexion testée'
+          : '— pas encore testée';
+        return `<tr><td>${esc(b.user)}</td><td>${esc(b.depuis)}</td><td>${b.quotaJour}</td><td>${b.envoyesAuj}</td><td>${etat}</td><td>` +
+          `<button class="ghost small" data-renfort="${b.pause ? 'reprendre' : 'pause'}" data-user="${esc(b.user)}">${b.pause ? 'Reprendre' : 'Pause'}</button> ` +
+          `<button class="ghost small" data-renfort="retirer" data-user="${esc(b.user)}">Retirer</button></td></tr>`;
+      })
+      .join('') +
+    '</tbody></table>';
+}
+
+$('#renfort-fichier').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) $('#renfort-texte').value = await f.text();
+});
+
+$('#btn-renfort-import').addEventListener('click', async () => {
+  const texte = $('#renfort-texte').value;
+  if (!texte.trim()) return setStatus('#renfort-status', 'Dépose un fichier ou colle au moins une ligne.', 'error');
+  setStatus('#renfort-status', '<span class="spinner"></span>Ajout des boîtes…', 'working');
+  const r = await api('/renfort/import', 'POST', { texte });
+  $('#renfort-texte').value = '';
+  $('#renfort-fichier').value = '';
+  if (!r.ok) return setStatus('#renfort-status', '⚠️ ' + esc(r.message || 'Import refusé'), 'error');
+  const ign = (r.ignorees || []).length ? ` · ${r.ignorees.length} ignorée(s), déjà la boîte d'une campagne` : '';
+  setStatus('#renfort-status', `✅ ${r.ajoutees} boîte(s) ajoutée(s), ${r.misesAJour} mise(s) à jour${ign}. Test des connexions…`, 'working');
+  const t = await api('/renfort/tester', 'POST', {});
+  const ko = (t.resultats || []).filter((x) => !x.ok);
+  setStatus('#renfort-status', ko.length ? `⚠️ ${ko.length} boîte(s) refusent la connexion — voir la liste.` : `✅ ${r.ajoutees} ajoutée(s), ${r.misesAJour} mise(s) à jour${ign}. Toutes les connexions passent.`, ko.length ? 'error' : 'done');
+  loadRenfort();
+});
+
+$('#btn-renfort-tester').addEventListener('click', async () => {
+  setStatus('#renfort-status', '<span class="spinner"></span>Test des connexions…', 'working');
+  const t = await api('/renfort/tester', 'POST', {});
+  const ko = (t.resultats || []).filter((x) => !x.ok);
+  setStatus('#renfort-status', ko.length ? `⚠️ ${ko.length} boîte(s) refusent la connexion.` : `✅ ${(t.resultats || []).length} connexion(s) réussie(s).`, ko.length ? 'error' : 'done');
+  loadRenfort();
+});
+
+$('#renfort-liste').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-renfort]');
+  if (!btn) return;
+  const action = btn.dataset.renfort;
+  if (action === 'retirer' && !confirm(`Retirer ${btn.dataset.user} du bassin ?\n\nSes contacts déjà joints ne seront plus relancés et ses réponses ne seront plus lues.`)) return;
+  await api('/renfort/etat', 'POST', { user: btn.dataset.user, action });
+  loadRenfort();
+});
+
 // ================= RÉGLAGES =================
 async function loadSettings() {
+  loadRenfort().catch(() => {});
   const s = await api('/settings');
   $('#smtp-host').value = s.smtp.host || '';
   $('#smtp-port').value = s.smtp.port || 587;
