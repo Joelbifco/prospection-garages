@@ -1,0 +1,154 @@
+// ============================================================================
+//  Alimenter — verse les trouvailles du moissonneur dans les campagnes de l'app.
+//
+//  Chaque nuit (cron), il remonte la RÉSERVE de contacts « nouveau » de chaque
+//  campagne jusqu'à une cible. L'envoi lui-même reste celui de l'app (plafond
+//  par boîte, un lot par jour, désabonnements, vérification des adresses).
+//
+//  Règles :
+//    - un courriel déjà dans N'IMPORTE quelle campagne n'est jamais rajouté ;
+//    - une seule adresse par entreprise (par nom de domaine) ;
+//    - jamais un organisme public, une école, une église ;
+//    - jamais un site qui affiche « pas de sollicitation » ;
+//    - le domaine doit pouvoir recevoir du courriel (MX) ;
+//    - la note du contact dit SUR QUELLE PAGE le courriel était affiché.
+//
+//  Usage :  node alimenter.mjs          (verse pour vrai)
+//           SEC=1 node alimenter.mjs    (à blanc : montre ce qu'il ferait)
+//  Arrêt :  créer le fichier STOP dans le dossier de la moisson.
+// ============================================================================
+import fs from 'node:fs';
+import path from 'node:path';
+import dns from 'node:dns/promises';
+import { randomUUID } from 'node:crypto';
+import { execSync } from 'node:child_process';
+
+const DIR = process.env.MOISSON_DIR || '/root/moisson';
+const DATA = process.env.PROSPECTION_DATA || '/root/prospection-garages/data';
+const CIBLE = Number(process.env.MOISSON_CIBLE) || 300; // réserve visée par campagne
+const MAX_NUIT = Number(process.env.MOISSON_MAX_NUIT) || 150; // ajout max par campagne et par nuit
+const SEC = !!process.env.SEC;
+const f = (n) => path.join(DIR, n);
+
+if (fs.existsSync(f('STOP'))) { console.log('STOP présent : rien versé.'); process.exit(0); }
+
+const PUBLIC = /gouv|\bville\b|ville-|\.ville\.|municipal|\bmrc\b|c[ée]gep|csss|cisss|ciusss|commission scolaire|centre de services scolaire|paroisse|[ée]glise|fabrique|dioc[èe]se|[ée]cole|coll[èe]ge|universit|biblioth|chsld|h[ôo]pital|clsc|caisse desjardins|parti |d[ée]put[ée]|syndicat|minist[èe]re/i;
+const PERSO = /@(gmail|hotmail|outlook|videotron|yahoo|live|bell|sympatico|icloud|msn|me|cgocable|globetrotter|telus|cooptel|xplornet|oricom|sogetel|maskatel|aol|ymail|protonmail|proton)\./;
+
+// Région de campagne d'après le code postal (même découpage que les campagnes).
+function regionDe(cp) {
+  const c = (cp || '').toUpperCase().replace(/\s/g, '');
+  if (/^H/.test(c)) return 'mtl';
+  if (/^G/.test(c)) return 'qc';
+  if (/^J(8|9|0X|0Y|0Z)/.test(c)) return 'gat';
+  if (/^J/.test(c)) return 'mtl';
+  return '';
+}
+const CAMPAGNE = {
+  mtl: { auto: 'moteurs', construction: 'mtl_construction', transport: 'mtl_transport', commerce: 'mtl_commerce' },
+  qc: { auto: 'quebec', construction: 'qc_construction', transport: 'qc_transport', commerce: 'qc_commerce' },
+  gat: { auto: 'gat_auto', construction: 'gat_construction', transport: 'gat_transport', commerce: 'gat_commerce' },
+};
+
+const lire = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
+const lignes = (n) => (fs.existsSync(f(n)) ? fs.readFileSync(f(n), 'utf8').split(/\r?\n/).filter(Boolean) : []);
+
+// 1) Tout ce que l'app connaît déjà (toutes campagnes confondues).
+const connus = new Set();
+const domaines = new Set();
+const reserve = {};
+for (const c of fs.readdirSync(DATA)) {
+  const d = path.join(DATA, c);
+  if (!fs.statSync(d).isDirectory()) continue;
+  const contacts = lire(path.join(d, 'contacts.json'), []);
+  reserve[c] = contacts.filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').length;
+  for (const x of [...contacts, ...lire(path.join(d, 'bounces.json'), [])]) {
+    const e = String(x.email || x.to || x.address || '').trim().toLowerCase();
+    if (!e.includes('@')) continue;
+    connus.add(e);
+    if (!PERSO.test(e)) domaines.add(e.split('@')[1]);
+  }
+}
+const traites = new Set(lignes('verses.txt')); // courriels déjà versés ou écartés par ce script
+
+// 2) Candidats du moissonneur.
+const besoin = {};
+for (const r of Object.values(CAMPAGNE)) for (const c of Object.values(r)) besoin[c] = Math.max(0, Math.min(MAX_NUIT, CIBLE - (reserve[c] || 0)));
+const lots = {};
+const ecartes = { deja: 0, public: 0, refus: 0, sansRegion: 0, sansCampagne: 0, plein: 0, mx: 0 };
+const marquer = [];
+const mx = new Map();
+async function recoit(dom) {
+  if (mx.has(dom)) return mx.get(dom);
+  let ok = false;
+  for (let t = 0; t < 2 && !ok; t++) {
+    try { ok = (await dns.resolveMx(dom)).length > 0; } catch (e) { if (e && (e.code === 'ENOTFOUND' || e.code === 'ENODATA')) break; }
+  }
+  mx.set(dom, ok);
+  return ok;
+}
+
+for (const l of lignes('resultats.jsonl')) {
+  let r;
+  try { r = JSON.parse(l); } catch { continue; }
+  if (r.etat !== 'courriel' || !r.courriels || !r.courriels.length) continue;
+  const { e, page } = r.courriels[0];
+  const dom = e.split('@')[1];
+  if (traites.has(e)) continue;
+  if (connus.has(e) || (!PERSO.test(e) && domaines.has(dom))) { ecartes.deja++; marquer.push(e); continue; }
+  if (r.refus) { ecartes.refus++; marquer.push(e); continue; }
+  if (PUBLIC.test(r.nom || '') || PUBLIC.test(r.hote || '') || PUBLIC.test(dom)) { ecartes.public++; marquer.push(e); continue; }
+  const region = r.region || regionDe(r.cp);
+  if (!region) { ecartes.sansRegion++; continue; } // on réessaiera si le code postal arrive plus tard
+  const camp = (CAMPAGNE[region] || {})[r.niche || 'commerce'];
+  if (!camp || !(camp in reserve)) { ecartes.sansCampagne++; continue; }
+  if ((lots[camp] || []).length >= besoin[camp]) { ecartes.plein++; continue; } // gardé pour une autre nuit
+  if (!(await recoit(dom))) { ecartes.mx++; marquer.push(e); continue; }
+  connus.add(e);
+  if (!PERSO.test(e)) domaines.add(dom);
+  let nom = String(r.nom || '').trim();
+  if (!nom || nom.length > 60 || /^(accueil|home|contact|bienvenue)$/i.test(nom)) nom = (r.hote || dom).replace(/\.[a-z.]+$/, '');
+  (lots[camp] = lots[camp] || []).push({
+    id: randomUUID(),
+    name: nom,
+    email: e,
+    phone: r.tel || '',
+    website: 'https://' + r.hote,
+    city: r.ville || '',
+    zone: r.ville || r.cp || '',
+    address: r.cp || '',
+    source: r.source === 'carte' ? 'carte + site web' : 'moisson web',
+    status: 'nouveau',
+    notes: 'Courriel affiché sur ' + (page || 'https://' + r.hote) + ' (relevé le ' + (r.le || '') + ')',
+    addedAt: new Date().toISOString(),
+  });
+  marquer.push(e);
+}
+
+const total = Object.values(lots).reduce((t, a) => t + a.length, 0);
+const bilan = Object.fromEntries(Object.entries(lots).map(([c, a]) => [c, { reserveAvant: reserve[c], ajoutes: a.length }]));
+console.log(new Date().toISOString(), SEC ? '[À BLANC]' : '', 'à verser :', total, JSON.stringify(bilan), '| écartés :', JSON.stringify(ecartes));
+if (SEC) {
+  for (const [c, a] of Object.entries(lots)) for (const x of a.slice(0, 4)) console.log('  ', c, '|', x.name, '|', x.email, '|', x.notes.slice(0, 90));
+  process.exit(0);
+}
+if (!total) { if (marquer.length) fs.appendFileSync(f('verses.txt'), marquer.join('\n') + '\n'); process.exit(0); }
+
+// 3) Écriture : l'app est arrêtée le temps d'écrire (sinon une lecture des
+//    réponses en cours pourrait réécrire le fichier par-dessus l'ajout).
+const pm2 = (cmd) => { try { execSync('pm2 ' + cmd + ' prospection', { stdio: 'ignore' }); return true; } catch { return false; } };
+pm2('stop');
+try {
+  for (const [c, ajout] of Object.entries(lots)) {
+    const p = path.join(DATA, c, 'contacts.json');
+    const cur = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const deja = new Set(cur.map((x) => (x.email || '').toLowerCase()));
+    const next = cur.concat(ajout.filter((x) => !deja.has(x.email)));
+    fs.writeFileSync(p + '.tmp', JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(p + '.tmp', p);
+  }
+  fs.appendFileSync(f('verses.txt'), marquer.join('\n') + '\n');
+} finally {
+  pm2('start');
+}
+fs.appendFileSync(f('alimenter.log'), new Date().toISOString() + ' versés ' + total + ' ' + JSON.stringify(bilan) + '\n');

@@ -116,3 +116,20 @@ qu'à `bifcoshop.com` (boîtes de gestion). Le défaut du code reste Hostinger
 - Une **adresse d'envoi neuve se réchauffe** avant d'envoyer en volume : garder les
   nouvelles campagnes en `findOnly` au départ.
 - Dépendances : `nodemailer` (envoi), `imapflow` + `mailparser` (lecture des réponses).
+
+## Moisson du web (sans Google) — `outils/moisson/`
+Depuis le 26 nov. 2026 (décision de Joel : « scrape tout, prends des semaines s'il faut »).
+Trouve des courriels d'entreprises du Québec en visitant leurs sites, puis les verse
+dans les campagnes. Tourne **sur le serveur**, hors de l'app, dans `/root/moisson`.
+
+| Pièce | Rôle |
+|---|---|
+| `moissonneur.mjs` | pm2 `moisson`, en continu. Lit `graines.jsonl` + `decouverts.txt`, visite chaque site (robots.txt respecté, accueil + pages contact), garde les sites **du Québec** (code postal G/H/J ou indicatif), note le courriel **affiché sur le site** et la page où il l'a vu, puis suit les liens vers d'autres sites (3 sauts max). Écrit `resultats.jsonl`. Ne touche jamais aux contacts. |
+| `carte.mjs` | pm2 `moisson-carte`, une passe. OpenStreetMap par tuiles de 1° : toute fiche avec site ou courriel, tous types d'entreprise → graines. Relançable (reprend les tuiles manquantes). |
+| `alimenter.mjs` | cron `40 2 * * *`. Remonte la réserve « nouveau » de chaque campagne jusqu'à 300 (max 150 par nuit), région par code postal, niche par mots-clés. Arrête l'app le temps d'écrire. `SEC=1` = à blanc. |
+
+- **Arrêter tout** : `touch /root/moisson/STOP` (le robot s'arrête, le cron ne verse plus rien). Reprendre : effacer `STOP`, `pm2 restart moisson`.
+- **Mettre à jour** : les scripts qui tournent sont des copies dans `/root/moisson/bin/` — après un changement ici, `scp` puis `pm2 restart moisson`.
+- **Règles à ne pas défaire** : seulement un courriel du domaine du site ou d'une messagerie grand public (jamais l'adresse de l'agence web) ; une adresse par entreprise ; jamais d'organisme public ; jamais un site qui affiche « pas de sollicitation » ; le robot se présente (`BifcoProspection/1.0`) et obéit à robots.txt ; la note du contact garde la page d'origine du courriel.
+- **Sources écartées exprès** (conditions qui interdisent la collecte ou l'usage commercial, ou robots.txt qui bloque) : Pages Jaunes, Uni-Pro, Point S, NAPA, CAA-Québec, Registre des entreprises (licence non commerciale). Ne pas les ajouter comme graines.
+- Le vrai plafond n'est plus les contacts mais **les boîtes d'envoi** (~290 courriels par jour ouvrable).
