@@ -378,3 +378,9 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 .cal-etapes li { margin-bottom: 6px; }
 .cal-url-ligne { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .cal-url { flex: 1 1 320px; min-width: 240px; background: var(--bg); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 12px; font-family: monospace; }
+
+/* Répondeur (brouillons de réponse) */
+.rc-robot { margin: 8px 0 4px; padding: 8px 10px; border-radius: 8px; font-size: 13px; background: rgba(127, 127, 127, 0.12); border-left: 3px solid var(--muted); }
+.rc-robot.rc-robot-pret { border-left-color: var(--ok); }
+.rc-robot small { color: var(--muted); }
+.rc-robot-etat { margin: 10px 0 12px; font-size: 13px; color: var(--muted); }

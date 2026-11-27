@@ -956,6 +956,7 @@ async function loadReplies() {
   const carte = (r) => {
     const verrou = r.segment === 'desabonne';
     const segActuel = colonneDe(r);
+    const br = r.brouillon; // ce que le répondeur a préparé pour ce message (ou rien)
     return `
     <div class="reply-card ${r.repondu ? 'rc-repondu' : 'rc-attente'}" data-id="${esc(r.contactId)}">
       <div class="rc-head">
@@ -968,11 +969,15 @@ async function loadReplies() {
       <div class="rc-from">&lt;${esc(r.from)}&gt;</div>
       ${r.subject ? `<div class="rc-subject">${esc(r.subject)}</div>` : ''}
       <div class="rc-text">${esc(r.text) || '(message sans texte)'}</div>
+      ${!verrou && br ? `<div class="rc-robot ${br.etat === 'brouillon' ? 'rc-robot-pret' : ''}">${br.etat === 'brouillon'
+        ? `🤖 <b>Brouillon du répondeur</b> — relis, corrige au besoin, puis « Répondre ». Rien n’est parti.`
+        : `🤖 <b>À toi de répondre</b> — le répondeur n’a rien écrit.`}${br.raison ? `<br><small>${esc(br.raison)}</small>` : ''}</div>` : ''}
       ${verrou
         ? `<div class="rc-verrou">🔒 Désabonné — on ne le recontacte plus par courriel. (Gardé dans la liste.)</div>`
-        : `<textarea class="rc-reply" rows="3" placeholder="Réponse à ${esc(r.name) || 'ce garage'}…"></textarea>`}
+        : `<textarea class="rc-reply" rows="${br && br.etat === 'brouillon' ? 7 : 3}" placeholder="Réponse à ${esc(r.name) || 'ce garage'}…">${br && br.etat === 'brouillon' ? esc(br.texte) : ''}</textarea>`}
       <div class="rc-actions">
         ${verrou ? '' : `<button class="primary rc-send" data-id="${esc(r.contactId)}">📧 Répondre</button>`}
+        ${!verrou && br ? `<button class="rc-ignorer" data-id="${esc(r.contactId)}">${br.etat === 'brouillon' ? 'Écarter le brouillon' : 'Compris'}</button>` : ''}
         ${r.contactId ? `<button class="rc-voir" data-id="${esc(r.contactId)}">📄 Conversation</button>` : ''}
         ${r.contactId ? `<span class="res-btns">${boutonsResultat({ id: r.contactId, interesse: r.interesse, soumission: r.soumission, ventes: r.ventes })}</span>` : ''}
         <span class="rc-sent" style="color:var(--ok);font-size:13px"></span>
@@ -984,7 +989,20 @@ async function loadReplies() {
     </div>`;
   };
 
-  box.innerHTML = `<div class="rep-board">` + COLS.map((c) => {
+  // État du répondeur, en une ligne au-dessus des colonnes.
+  let ligneRobot = '';
+  try {
+    const e = await api('/repondeur');
+    const pret = replies.filter((r) => r.brouillon && r.brouillon.etat === 'brouillon').length;
+    if (e && !e.error) {
+      if (e.mode === 'off') ligneRobot = '🤖 Répondeur éteint.';
+      else if (!e.sdk) ligneRobot = '🤖 Répondeur arrêté : il manque un paquet sur le serveur.';
+      else if (!e.cle) ligneRobot = '🤖 Répondeur prêt, mais sans clé : il n’écrit rien tant que la clé n’est pas posée sur le serveur.';
+      else ligneRobot = `🤖 Répondeur ${e.mode === 'auto' ? '<b>en envoi automatique</b>' : 'en mode brouillon (rien ne part sans toi)'} · <b>${pret}</b> brouillon(s) à relire · ${e.aujourdhui} rédigé(s) aujourd’hui.`;
+    }
+  } catch { /* la ligne est facultative */ }
+
+  box.innerHTML = (ligneRobot ? `<p class="rc-robot-etat">${ligneRobot}</p>` : '') + `<div class="rep-board">` + COLS.map((c) => {
     const liste = parColonne[c.key];
     return `<section class="rep-col rep-col-${c.key}">
       <header class="rep-col-head"><span>${c.icone} ${c.titre}</span><span class="rep-col-n">${liste.length}</span></header>
@@ -1019,6 +1037,21 @@ async function loadReplies() {
   );
 
   brancherBoutonsResultat(box, loadReplies);
+
+  // Écarter le brouillon du répondeur (ou son avis « à toi de répondre »).
+  $$('.rc-ignorer').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const r = await api('/repondeur/ignorer', 'POST', { contactId: btn.dataset.id });
+        if (r && r.error) throw new Error(r.error);
+        await loadReplies();
+      } catch (e) {
+        toast('Erreur : ' + e.message, 'err');
+        btn.disabled = false;
+      }
+    })
+  );
 
   // Classer une carte dans une autre colonne.
   //  - vers « Intéressé » : marque ⭐ du contact ; un refus mou repasse à traiter

@@ -15,6 +15,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import dnsMod, { promises as dns } from 'node:dns';
 import https from 'node:https';
 import { demarrerMiseAJourAuto } from './mise-a-jour-auto.js';
+import { rediger, etatRepondeur, lireCle, MODELE as MODELE_REPONDEUR } from './repondeur.js';
 
 // Le serveur (DigitalOcean) n'a PAS de route IPv6. Or smtp.hostinger.com /
 // imap.hostinger.com répondent parfois en IPv6 (via Cloudflare) : Node essaie
@@ -222,6 +223,7 @@ const DEFAULTS = {
   sends: [],
   replies: [],
   bounces: [],
+  brouillons: [], // réponses rédigées par le répondeur (voir repondeur.js)
 };
 
 // Migration : ancienne structure plate (data/settings.json…) → data/garages/…
@@ -886,11 +888,13 @@ function rampCap(day) {
 // n'ont pas de champ `boite` : ils viennent de la boîte principale de la campagne.
 const boiteDuSend = (s, principale) => String(s.boite || principale || '').trim().toLowerCase();
 // Envois réussis aujourd'hui. Avec `boite`, seulement ceux de cette boîte-là.
+// Une RÉPONSE dans une conversation ouverte ne compte pas (27 nov. 2026) : la
+// limite du jour protège la boîte contre le volume à froid, pas contre ça.
 function countSentToday(sends, boite, principale) {
   const start = startOfTodayMs();
   let n = 0;
   for (const s of sends) {
-    if (s.status !== 'ok' || new Date(s.at).getTime() < start) continue;
+    if (s.status !== 'ok' || s.isReply || new Date(s.at).getTime() < start) continue;
     if (boite && boiteDuSend(s, principale) !== boite) continue;
     n++;
   }
@@ -960,7 +964,7 @@ async function envoyesAujParBoites() {
     const s = await campaignCtx.run(c.id, () => load('settings'));
     const principale = String(s.smtp?.user || '').trim().toLowerCase();
     for (const x of await campaignCtx.run(c.id, () => load('sends'))) {
-      if (x.status !== 'ok' || new Date(x.at).getTime() < debut) continue;
+      if (x.status !== 'ok' || x.isReply || new Date(x.at).getTime() < debut) continue;
       const b = boiteDuSend(x, principale);
       n.set(b, (n.get(b) || 0) + 1);
     }
@@ -2547,7 +2551,7 @@ async function performanceBoites(jours) {
         }
         const f = fiche(b);
         const t = new Date(s.at).getTime();
-        if (t >= debutAuj) f.envoyesAuj++;
+        if (t >= debutAuj && !s.isReply) f.envoyesAuj++; // une réponse ne compte pas dans le quota
         if (s.isReply || !s.contactId) continue;
         if (!f.premierEnvoi || s.at < f.premierEnvoi) f.premierEnvoi = s.at;
         if (!parContact.has(s.contactId)) parContact.set(s.contactId, []);
@@ -3006,6 +3010,8 @@ async function checkReplies(renfort) {
       /* alerte échouée, on réessaiera au prochain passage */
     }
   }
+  // Répondeur : met en file les réponses qui attendent un brouillon (sans bloquer ici).
+  try { await repondeurPlanifier(); } catch (e) { console.error('  ⚠  Répondeur (file) :', String(e.message).slice(0, 120)); }
   return { new: matches.length, newBounces: bounceHits, total: replies.length };
 }
 
@@ -3121,10 +3127,32 @@ async function sendReplyTo(contactId, body, opts = {}) {
   ]);
   const contact = contacts.find((c) => c.id === contactId);
   if (!contact || !contact.email) throw new Error('Contact introuvable');
-  const transport = makeTransport(settings);
-  const fromLine = settings.from.name
-    ? `"${settings.from.name}" <${settings.from.email}>`
-    : settings.from.email;
+  // La réponse part de la boîte qui a écrit au contact en dernier (27 nov. 2026).
+  // Avant, elle partait toujours de la boîte principale : un contact joint par une
+  // boîte de renfort recevait la réponse d'une adresse à laquelle il n'avait jamais écrit.
+  const principale = String(settings.smtp?.user || '').trim().toLowerCase();
+  let boite = principale;
+  let dernierEnvoi = null;
+  for (const s of sends) {
+    if (s.contactId !== contactId || s.status !== 'ok' || s.isReply) continue;
+    if (!dernierEnvoi || new Date(s.at) > new Date(dernierEnvoi.at)) dernierEnvoi = s;
+  }
+  if (dernierEnvoi) boite = boiteDuSend(dernierEnvoi, principale);
+  let envoi = settings;
+  if (boite && boite !== principale) {
+    const b = lireRenfort().boites.find((x) => String(x.user || '').trim().toLowerCase() === boite);
+    if (b) {
+      envoi = {
+        ...settings,
+        smtp: { ...settings.smtp, user: b.user, pass: b.pass, ...(b.host ? { host: b.host, port: Number(b.port) || 587, secure: !!b.secure } : {}) },
+        from: { ...settings.from, email: b.user },
+      };
+    } else boite = principale; // boîte de renfort retirée depuis : on répond de la principale
+  }
+  const transport = makeTransport(envoi);
+  const fromLine = envoi.from.name
+    ? `"${envoi.from.name}" <${envoi.from.email}>`
+    : envoi.from.email;
   const last = replies
     .filter((r) => r.contactId === contactId)
     .sort((a, b) => new Date(b.date) - new Date(a.date))[0];
@@ -3151,9 +3179,168 @@ async function sendReplyTo(contactId, body, opts = {}) {
     at: new Date().toISOString(),
     messageId: info.messageId || '',
     isReply: true,
+    boite, // boîte qui a répondu (principale ou renfort)
+    texte: String(body).slice(0, 4000), // gardé pour relire le fil (et pour le répondeur)
+    ...(opts.auto ? { auto: true } : {}), // envoyée par le répondeur, sans relecture
   });
   await save('sends', sends);
   return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+//  Répondeur (27 nov. 2026, demande de Joel) : Claude rédige la réponse aux
+//  personnes qui répondent à nos courriels. Voir repondeur.js pour les consignes.
+//  Réglage dans data/repondeur.json : { "mode": "brouillon" | "auto" | "off" }.
+//    - brouillon (défaut) : il écrit, RIEN ne part ; on relit dans l'onglet Réponses.
+//    - auto : il envoie lui-même (à n'allumer qu'avec l'OK de Joel).
+//  Sans clé dans data/cle-api.txt, il ne fait rien.
+// ---------------------------------------------------------------------------
+const REPONDEUR_FILE = path.join(DATA_DIR, 'repondeur.json');
+const CLE_API_FILE = path.join(DATA_DIR, 'cle-api.txt');
+const REPONDEUR_JOURS = 14;   // on ne rédige que pour les réponses des 14 derniers jours
+const REPONDEUR_AUTO_MAX = 2; // réponses automatiques par conversation ; ensuite, un humain
+const REPONDEUR_ESSAIS = 3;   // essais en cas de panne (réseau, quota)
+function repondeurConfig() {
+  let c = {};
+  try { c = JSON.parse(readFileSync(REPONDEUR_FILE, 'utf8')) || {}; } catch { /* absent = défauts */ }
+  const mode = ['off', 'brouillon', 'auto'].includes(c.mode) ? c.mode : 'brouillon';
+  return { mode, maxParJour: Math.max(1, Math.min(200, Number(c.maxParJour) || 40)) };
+}
+const repondeurCompte = { jour: '', n: 0 }; // rédactions du jour (plafond de dépense)
+function repondeurFaitAuj() {
+  if (repondeurCompte.jour !== todayStr()) { repondeurCompte.jour = todayStr(); repondeurCompte.n = 0; }
+  return repondeurCompte.n;
+}
+
+// Le fil d'un contact, du plus ancien au plus récent (nos courriels + ses réponses).
+function filConversation(contact, { sends, templates, settings, replies }) {
+  const nous = sends
+    .filter((s) => s.contactId === contact.id && s.status === 'ok')
+    .map((s) => {
+      const tpl = templates.find((t) => t.id === s.templateId);
+      let corps = '(texte non conservé)';
+      if (s.isReply) corps = s.texte || '(réponse envoyée de l\'app, texte non conservé)';
+      else if (tpl) corps = buildEmailBody(renderTemplate(tpl.body, contact), settings);
+      return { at: s.at, sens: 'envoye', subject: s.subject || (tpl ? renderTemplate(tpl.subject, contact) : ''), corps };
+    });
+  const lui = replies
+    .filter((r) => r.contactId === contact.id && !r.auto)
+    .map((r) => ({ at: r.date, sens: 'recu', subject: r.subject || '', corps: r.text || '' }));
+  return [...nous, ...lui].sort((a, b) => new Date(a.at) - new Date(b.at)).slice(-10);
+}
+
+// Un brouillon vient d'être envoyé (par quelqu'un, ou par le répondeur en mode auto).
+async function brouillonsEnvoyes(contactId, par) {
+  const brouillons = await load('brouillons');
+  let change = false;
+  for (const b of brouillons) {
+    if (b.contactId !== contactId || !['brouillon', 'humain'].includes(b.etat)) continue;
+    b.etat = 'envoye';
+    b.envoyeLe = new Date().toISOString();
+    b.par = par;
+    change = true;
+  }
+  if (change) await save('brouillons', brouillons);
+}
+
+// Rédige (une fois) la réponse au message `messageId` de la campagne courante.
+async function repondeurTraiter(messageId) {
+  const conf = repondeurConfig();
+  const cle = lireCle(CLE_API_FILE);
+  if (conf.mode === 'off' || !cle) return;
+  const [replies, contacts, sends, templates, settings] = await Promise.all([
+    load('replies'), load('contacts'), load('sends'), load('templates'), load('settings'),
+  ]);
+  const r = replies.find((x) => x.messageId === messageId);
+  const contact = r && contacts.find((c) => c.id === r.contactId);
+  if (!r || !contact || !contact.email || contact.segment) return; // jamais à un refus ni à un désabonné
+  const camp = CAMPAIGNS.find((c) => c.id === currentCampaign());
+  const autos = sends.filter((s) => s.isReply && s.auto && s.status === 'ok' && s.contactId === contact.id).length;
+  let resultat;
+  if (autos >= REPONDEUR_AUTO_MAX) {
+    resultat = { action: 'humain', texte: '', raison: `déjà ${autos} réponses automatiques dans cette conversation` };
+  } else {
+    if (repondeurFaitAuj() >= conf.maxParJour) return; // plafond du jour : on reprendra demain
+    repondeurCompte.n++;
+    try {
+      resultat = await rediger({
+        cle,
+        campagne: camp ? camp.name : currentCampaign(),
+        type: typeCampagne(),
+        contact: { nom: contact.name || '', ville: contact.city || contact.zone || '', aLaisseUnNumero: !!(contact.aRappeler || contact.rappelFait) },
+        fil: filConversation(contact, { sends, templates, settings, replies }),
+      });
+    } catch (e) {
+      resultat = { action: 'erreur', texte: '', raison: String((e && e.message) || e).slice(0, 200) };
+    }
+  }
+  const brouillons = await load('brouillons');
+  let rec = brouillons.find((b) => b.replyId === messageId);
+  if (!rec) { rec = { id: randomUUID(), contactId: contact.id, replyId: messageId, date: r.date }; brouillons.push(rec); }
+  Object.assign(rec, {
+    etat: resultat.action === 'repondre' ? 'brouillon' : resultat.action, // brouillon | humain | erreur
+    texte: resultat.texte || '',
+    raison: resultat.raison || '',
+    recherches: resultat.recherches || [],
+    jetons: resultat.jetons || null,
+    majLe: new Date().toISOString(),
+    essais: (rec.essais || 0) + 1,
+  });
+  await save('brouillons', brouillons);
+  if (resultat.action === 'erreur') console.error(`  ⚠  Répondeur ${currentCampaign()} : ${resultat.raison}`);
+  else console.log(`  🤖  Répondeur ${currentCampaign()} : ${rec.etat === 'brouillon' ? 'brouillon prêt' : 'à un humain'} — ${String(rec.raison).slice(0, 90)}`);
+  if (resultat.action === 'repondre' && conf.mode === 'auto') {
+    try {
+      await sendReplyTo(contact.id, resultat.texte, { auto: true });
+      await brouillonsEnvoyes(contact.id, 'répondeur');
+    } catch (e) {
+      console.error(`  ⚠  Répondeur ${currentCampaign()} : envoi impossible, le brouillon reste à relire (${String(e.message).slice(0, 100)})`);
+    }
+  }
+}
+
+// File d'attente : une rédaction à la fois, toutes campagnes confondues.
+let fileRepondeur = Promise.resolve();
+const repondeurEnFile = new Set();
+function repondeurMettreEnFile(campagne, messageId) {
+  const k = campagne + '|' + messageId;
+  if (repondeurEnFile.has(k)) return;
+  repondeurEnFile.add(k);
+  fileRepondeur = fileRepondeur
+    .then(() => campaignCtx.run(campagne, () => repondeurTraiter(messageId)))
+    .catch((e) => console.error('  ⚠  Répondeur :', String((e && e.message) || e).slice(0, 160)))
+    .finally(() => repondeurEnFile.delete(k));
+}
+
+// Repère, dans la campagne courante, les réponses qui attendent un brouillon : la
+// dernière VRAIE réponse de chaque contact (ni automatique, ni refus), récente,
+// à laquelle on n'a pas encore répondu. Appelé après chaque lecture des boîtes.
+async function repondeurPlanifier() {
+  if (repondeurConfig().mode === 'off' || !lireCle(CLE_API_FILE)) return 0;
+  const [replies, contacts, sends, brouillons] = await Promise.all([
+    load('replies'), load('contacts'), load('sends'), load('brouillons'),
+  ]);
+  const depuis = Date.now() - REPONDEUR_JOURS * 86400000;
+  const parId = new Map(contacts.map((c) => [c.id, c]));
+  const faits = new Map(brouillons.map((b) => [b.replyId, b]));
+  const derniere = new Map(); // contact → sa dernière vraie réponse
+  for (const r of replies) {
+    if (r.auto || !r.contactId || !r.messageId) continue;
+    const d = derniere.get(r.contactId);
+    if (!d || new Date(r.date) > new Date(d.date)) derniere.set(r.contactId, r);
+  }
+  let n = 0;
+  for (const r of derniere.values()) {
+    if (new Date(r.date).getTime() < depuis) continue;
+    const c = parId.get(r.contactId);
+    if (!c || !c.email || c.segment || c.status === 'invalide') continue;
+    const b = faits.get(r.messageId);
+    if (b && !(b.etat === 'erreur' && (b.essais || 1) < REPONDEUR_ESSAIS)) continue; // déjà rédigé
+    if (sends.some((s) => s.isReply && s.status === 'ok' && s.contactId === r.contactId && new Date(s.at) >= new Date(r.date))) continue; // déjà répondu
+    repondeurMettreEnFile(currentCampaign(), r.messageId);
+    n++;
+  }
+  return n;
 }
 
 // Prévient l'utilisateur par courriel quand tous les garages ont été contactés
@@ -4585,7 +4772,9 @@ async function handleApi(req, res, url) {
     }
   }
   if (p === '/api/replies' && method === 'GET') {
-    const [replies, sends, contacts] = await Promise.all([load('replies'), load('sends'), load('contacts')]);
+    const [replies, sends, contacts, brouillons] = await Promise.all([load('replies'), load('sends'), load('contacts'), load('brouillons')]);
+    // Ce que le répondeur a préparé pour chaque message (brouillon, ou « à un humain »).
+    const prepare = new Map(brouillons.filter((b) => b.etat === 'brouillon' || b.etat === 'humain').map((b) => [b.replyId, b]));
     // Réponses que TU as envoyées depuis l'app (bouton « Répondre »).
     const mesReponses = sends.filter((s) => s.isReply && s.status === 'ok' && s.contactId);
     const parId = new Map(contacts.map((c) => [c.id, c]));
@@ -4603,7 +4792,9 @@ async function handleApi(req, res, url) {
           (s) => s.contactId === r.contactId && new Date(s.at) >= new Date(r.date)
         );
         const c = parId.get(r.contactId) || {};
-        return { ...r, repondu, interesse: c.interesse || null, soumission: c.soumission || null, segment: c.segment || null, ventes: ventesPar.get(r.contactId) || [] };
+        const b = !repondu && r.messageId ? prepare.get(r.messageId) : null;
+        const brouillon = b ? { etat: b.etat, texte: b.texte || '', raison: b.raison || '' } : null;
+        return { ...r, repondu, brouillon, interesse: c.interesse || null, soumission: c.soumission || null, segment: c.segment || null, ventes: ventesPar.get(r.contactId) || [] };
       })
       .sort((a, b) => new Date(b.date) - new Date(a.date));
     return sendJSON(res, 200, sorted);
@@ -4769,10 +4960,38 @@ async function handleApi(req, res, url) {
       return sendJSON(res, 400, { error: 'Message vide' });
     try {
       const r = await sendReplyTo(contactId, body);
+      await brouillonsEnvoyes(contactId, 'humain'); // le brouillon du répondeur, s'il y en avait un, est réglé
       return sendJSON(res, 200, r);
     } catch (e) {
       return sendJSON(res, 200, { error: e.message });
     }
+  }
+  // État du répondeur (pour l'onglet Réponses). Ne renvoie jamais la clé.
+  if (p === '/api/repondeur' && method === 'GET') {
+    const conf = repondeurConfig();
+    const etat = await etatRepondeur(CLE_API_FILE);
+    return sendJSON(res, 200, { mode: conf.mode, cle: etat.cle, sdk: etat.sdk, modele: MODELE_REPONDEUR, aujourdhui: repondeurFaitAuj(), maxParJour: conf.maxParJour });
+  }
+  // Faire passer le répondeur tout de suite sur la campagne affichée (sinon il passe
+  // tout seul après chaque lecture des boîtes, aux 30 minutes).
+  if (p === '/api/repondeur/passer' && method === 'POST') {
+    try {
+      return sendJSON(res, 200, { ok: true, enFile: await repondeurPlanifier() });
+    } catch (e) {
+      return sendJSON(res, 200, { error: e.message });
+    }
+  }
+  // Écarter le brouillon (ou l'avis « à un humain ») d'un contact, sans rien envoyer.
+  if (p === '/api/repondeur/ignorer' && method === 'POST') {
+    const { contactId } = await readBody(req);
+    if (!contactId) return sendJSON(res, 400, { error: 'contactId requis' });
+    const brouillons = await load('brouillons');
+    let n = 0;
+    for (const b of brouillons) {
+      if (b.contactId === contactId && (b.etat === 'brouillon' || b.etat === 'humain')) { b.etat = 'ignore'; b.majLe = new Date().toISOString(); n++; }
+    }
+    if (n) await save('brouillons', brouillons);
+    return sendJSON(res, 200, { ok: true, ignores: n });
   }
 
   // --- Statistiques ---
