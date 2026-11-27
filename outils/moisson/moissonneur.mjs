@@ -289,6 +289,19 @@ async function passe() {
     if (!hote || vus.has(hote) || file.has(hote)) continue;
     file.set(hote, { hote, prof: Number(prof) || 1, source: 'liens' });
   }
+  // File vide : on ne s'arrête pas. Les sites québécois trouvés au dernier saut
+  // (dont on n'avait pas suivi les liens) repartent comme nouveaux points de
+  // départ. La boule de neige ne roule qu'à partir de sites du Québec, donc elle
+  // reste au Québec, et elle continue tant qu'il reste des sites à découvrir.
+  if (!file.size) {
+    const etendus = new Set(lignes('etendus.txt'));
+    for (const l of lignes('resultats.jsonl')) {
+      let r;
+      try { r = JSON.parse(l); } catch { continue; }
+      if ((r.prof || 0) < PROF_MAX || !r.hote || etendus.has(r.hote) || file.has(r.hote)) continue;
+      file.set(r.hote, { hote: r.hote, prof: 0, qcSur: true, etendre: true, source: 'liens' });
+    }
+  }
   let liste = [...file.values()];
   if (MAX_PAR_PASSE) liste = liste.slice(0, MAX_PAR_PASSE);
   if (!liste.length) return 0;
@@ -305,6 +318,15 @@ async function passe() {
       // Garde-fou : jamais plus de 75 s sur un site (une connexion coincée ne bloque pas l'ouvrier).
       try { r = await Promise.race([traiter(g), new Promise((ok) => setTimeout(() => ok({ hote: g.hote, etat: 'trop-long' }), 75000))]); } catch (e) { r = { hote: g.hote, etat: 'erreur', msg: String(e && e.message).slice(0, 80) }; }
       compte[r.etat] = (compte[r.etat] || 0) + 1;
+      if (g.etendre) {
+        // Site déjà dans les résultats : on garde seulement ses liens.
+        fs.appendFileSync(f('etendus.txt'), g.hote + '\n');
+        const neufs = (r._liens || []).filter((h) => !vus.has(h) && !file.has(h) && !dejaDecouverts.has(h));
+        for (const h of neufs) dejaDecouverts.add(h);
+        if (neufs.length) fs.appendFileSync(f('decouverts.txt'), neufs.map((h) => h + '\t1').join('\n') + '\n');
+        if (++faits % 200 === 0) console.log(new Date().toISOString(), faits + '/' + liste.length, JSON.stringify(compte));
+        continue;
+      }
       fs.appendFileSync(f('vus.txt'), g.hote + '\n');
       if (r.hote && r.hote !== g.hote && !vus.has(r.hote)) fs.appendFileSync(f('vus.txt'), r.hote + '\n');
       if (r.etat === 'courriel' || r.etat === 'sans-courriel') {

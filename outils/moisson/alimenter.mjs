@@ -26,7 +26,7 @@ import { execSync } from 'node:child_process';
 const DIR = process.env.MOISSON_DIR || '/root/moisson';
 const DATA = process.env.PROSPECTION_DATA || '/root/prospection-garages/data';
 const CIBLE = Number(process.env.MOISSON_CIBLE) || 300; // réserve visée par campagne
-const MAX_NUIT = Number(process.env.MOISSON_MAX_NUIT) || 150; // ajout max par campagne et par nuit
+const MAX_NUIT = Number(process.env.MOISSON_MAX_NUIT) || 300; // ajout max par campagne et par nuit (une campagne à sec se remplit en une nuit)
 const SEC = !!process.env.SEC;
 const f = (n) => path.join(DIR, n);
 
@@ -44,6 +44,17 @@ function regionDe(cp) {
   if (/^J/.test(c)) return 'mtl';
   return '';
 }
+// Sans code postal : l'indicatif régional quand il est sans ambiguïté
+// (819/873 couvrent Gatineau ET l'Estrie/la Mauricie : on ne devine pas).
+function regionTel(tel) {
+  const i = String(tel || '').replace(/\D/g, '').replace(/^1/, '').slice(0, 3);
+  if (/^(418|581|367)$/.test(i)) return 'qc';
+  if (/^(514|438|263|450|579|354)$/.test(i)) return 'mtl';
+  return '';
+}
+// « Garages » couvre l'auto partout au Québec : elle prend le surplus auto
+// (campagne régionale pleine, ou région inconnue).
+const AUTO_PARTOUT = 'garages';
 const CAMPAGNE = {
   mtl: { auto: 'moteurs', construction: 'mtl_construction', transport: 'mtl_transport', commerce: 'mtl_commerce' },
   qc: { auto: 'quebec', construction: 'qc_construction', transport: 'qc_transport', commerce: 'qc_commerce' },
@@ -74,6 +85,7 @@ const traites = new Set(lignes('verses.txt')); // courriels déjà versés ou é
 // 2) Candidats du moissonneur.
 const besoin = {};
 for (const r of Object.values(CAMPAGNE)) for (const c of Object.values(r)) besoin[c] = Math.max(0, Math.min(MAX_NUIT, CIBLE - (reserve[c] || 0)));
+if (AUTO_PARTOUT in reserve) besoin[AUTO_PARTOUT] = Math.max(0, Math.min(MAX_NUIT, CIBLE - (reserve[AUTO_PARTOUT] || 0)));
 const lots = {};
 const ecartes = { deja: 0, public: 0, refus: 0, sansRegion: 0, sansCampagne: 0, plein: 0, mx: 0 };
 const marquer = [];
@@ -98,11 +110,14 @@ for (const l of lignes('resultats.jsonl')) {
   if (connus.has(e) || (!PERSO.test(e) && domaines.has(dom))) { ecartes.deja++; marquer.push(e); continue; }
   if (r.refus) { ecartes.refus++; marquer.push(e); continue; }
   if (PUBLIC.test(r.nom || '') || PUBLIC.test(r.hote || '') || PUBLIC.test(dom)) { ecartes.public++; marquer.push(e); continue; }
-  const region = r.region || regionDe(r.cp);
-  if (!region) { ecartes.sansRegion++; continue; } // on réessaiera si le code postal arrive plus tard
-  const camp = (CAMPAGNE[region] || {})[r.niche || 'commerce'];
-  if (!camp || !(camp in reserve)) { ecartes.sansCampagne++; continue; }
-  if ((lots[camp] || []).length >= besoin[camp]) { ecartes.plein++; continue; } // gardé pour une autre nuit
+  const region = r.region || regionDe(r.cp) || regionTel(r.tel);
+  const nicheR = r.niche || 'commerce';
+  const place = (c) => c && c in reserve && (lots[c] || []).length < besoin[c];
+  let camp = region ? (CAMPAGNE[region] || {})[nicheR] : '';
+  if (!place(camp) && nicheR === 'auto' && place(AUTO_PARTOUT)) camp = AUTO_PARTOUT;
+  if (!camp) { ecartes.sansRegion++; continue; } // on réessaiera si le code postal arrive plus tard
+  if (!(camp in reserve)) { ecartes.sansCampagne++; continue; }
+  if (!place(camp)) { ecartes.plein++; continue; } // gardé pour une autre nuit
   if (!(await recoit(dom))) { ecartes.mx++; marquer.push(e); continue; }
   connus.add(e);
   if (!PERSO.test(e)) domaines.add(dom);
