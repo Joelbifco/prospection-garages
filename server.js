@@ -162,6 +162,12 @@ function isBusinessCampaign(id = currentCampaign()) {
   const c = CAMPAIGNS.find((x) => x.id === id);
   return !!(c && c.businesses);
 }
+// Deux sortes de pistes (demande de Joel, 27 nov. 2026) : la campagne « garages »
+// cherche des garages PARTENAIRES (installateurs) ; toutes les autres offrent des
+// moteurs à des entreprises, donc des ACHETEURS.
+function typeCampagne(id = currentCampaign()) {
+  return isBusinessCampaign(id) ? 'acheteur' : 'partenaire';
+}
 // La niche (secteur) ciblée par la campagne courante, ex. 'auto', 'construction'.
 function campaignNiche(id = currentCampaign()) {
   const c = CAMPAIGNS.find((x) => x.id === id);
@@ -2387,6 +2393,7 @@ async function tousLesLeads() {
         .map((x) => ({
           campagne: c.id,
           campagneNom: c.name,
+          type: typeCampagne(c.id), // 'acheteur' ou 'partenaire'
           contactId: x.id,
           name: x.name || '',
           email: x.email || '',
@@ -2400,6 +2407,173 @@ async function tousLesLeads() {
   }
   out.sort((a, b) => new Date(a.depuis || 0) - new Date(b.depuis || 0));
   return out;
+}
+// Les pistes DÉJÀ rappelées, toutes campagnes confondues (les 200 plus récentes).
+async function tousLesRappeles() {
+  const out = [];
+  for (const c of CAMPAIGNS) {
+    const ls = await campaignCtx.run(c.id, async () => {
+      const contacts = await load('contacts');
+      return contacts
+        .filter((x) => x.rappelFait)
+        .map((x) => ({
+          campagne: c.id,
+          campagneNom: c.name,
+          type: typeCampagne(c.id),
+          contactId: x.id,
+          name: x.name || '',
+          email: x.email || '',
+          tel: (x.rappelInfo && x.rappelInfo.tel) || x.phone || '',
+          sujet: (x.rappelInfo && x.rappelInfo.sujet) || '',
+          zone: x.zone || x.city || '',
+          quand: x.rappelFait,
+          par: x.rappelePar || '',
+        }));
+    });
+    out.push(...ls);
+  }
+  out.sort((a, b) => new Date(b.quand) - new Date(a.quand));
+  return out.slice(0, 200);
+}
+
+// ---------------------------------------------------------------------------
+//  Performance de CHAQUE boîte d'envoi (demande de Joel, 27 nov. 2026) : les
+//  boîtes principales des campagnes ET les boîtes de renfort, côte à côte.
+//  Une réponse, une piste ou un rebond va à la boîte qui a écrit au contact en
+//  dernier avant l'événement (les envois d'avant nov. 2026 n'ont pas de champ
+//  `boite` : ils viennent de la boîte principale de la campagne).
+// ---------------------------------------------------------------------------
+async function performanceBoites(jours) {
+  const depuis = jours ? Date.now() - jours * 86400000 : 0;
+  const dans = (d) => !!d && new Date(d).getTime() >= depuis;
+  const debutAuj = startOfTodayMs();
+  const paliers = lireBoites();
+  const renfort = new Map(lireRenfort().boites.map((b) => [String(b.user || '').trim().toLowerCase(), b]));
+  const B = new Map();
+  const fiche = (b) => {
+    if (!B.has(b)) {
+      B.set(b, {
+        boite: b, categorie: renfort.has(b) ? 'renfort' : 'campagne', principaleDe: [], campagnes: new Set(),
+        quotaJour: 0, envoyesAuj: 0, envois: 0, joints: new Set(), repondants: new Set(), rebonds: 0,
+        pistes: 0, premierEnvoi: null, pause: '', jourRodage: null,
+      });
+    }
+    return B.get(b);
+  };
+  for (const camp of CAMPAIGNS) {
+    await campaignCtx.run(camp.id, async () => {
+      const [settings, contacts, sends, replies, bounces] = await Promise.all([
+        load('settings'), load('contacts'), load('sends'), load('replies'), load('bounces'),
+      ]);
+      const principale = String(settings.smtp?.user || '').trim().toLowerCase();
+      if (principale) {
+        const f = fiche(principale);
+        f.principaleDe.push(camp.name);
+        const wu = warmupInfo(settings, sends);
+        f.quotaJour += wu.enabled ? Number(wu.cap) : quotaQuotidien(settings.auto);
+        if (wu.enabled) f.jourRodage = f.jourRodage == null ? wu.day : Math.min(f.jourRodage, wu.day);
+        const a = settings.auto || {};
+        if (!a.enabled) f.pause = f.pause || 'envoi automatique éteint';
+        else if (a.findOnly) f.pause = f.pause || 'recherche seulement';
+        else if (a.pauseAuto) f.pause = f.pause || 'pause automatique';
+      }
+      const parContact = new Map(); // contact → envois réussis, du plus vieux au plus récent
+      for (const s of sends) {
+        const b = boiteDuSend(s, principale);
+        if (!b) continue;
+        if (s.status !== 'ok') {
+          // Destinataire refusé à l'envoi : c'est un rebond, comme dans santeBoite.
+          if (dans(s.at) && DESTINATAIRE_REFUSE_RE.test(String(s.error || ''))) fiche(b).rebonds++;
+          continue;
+        }
+        const f = fiche(b);
+        const t = new Date(s.at).getTime();
+        if (t >= debutAuj) f.envoyesAuj++;
+        if (s.isReply || !s.contactId) continue;
+        if (!f.premierEnvoi || s.at < f.premierEnvoi) f.premierEnvoi = s.at;
+        if (!parContact.has(s.contactId)) parContact.set(s.contactId, []);
+        parContact.get(s.contactId).push({ t, b });
+        if (!dans(s.at)) continue;
+        f.envois++;
+        f.joints.add(camp.id + '|' + s.contactId);
+        f.campagnes.add(camp.name);
+      }
+      for (const l of parContact.values()) l.sort((x, y) => x.t - y.t);
+      // Boîte qui a écrit au contact en dernier avant `quand` (sinon sa première).
+      const boiteDe = (contactId, quand) => {
+        const l = parContact.get(contactId);
+        if (!l || !l.length) return '';
+        const t = quand ? new Date(quand).getTime() : Infinity;
+        let b = l[0].b;
+        for (const e of l) { if (e.t <= t) b = e.b; else break; }
+        return b;
+      };
+      for (const r of replies) {
+        if (r.auto || !r.contactId || !dans(r.date)) continue;
+        const b = boiteDe(r.contactId, r.date);
+        if (b) fiche(b).repondants.add(camp.id + '|' + r.contactId);
+      }
+      for (const x of bounces) {
+        if (!dans(x.date)) continue;
+        const b = String(x.boite || principale).trim().toLowerCase();
+        if (b) fiche(b).rebonds++;
+      }
+      for (const c of contacts) {
+        // Piste = réponse non négative avec un numéro (à rappeler, ou déjà rappelée).
+        const quand = (c.aRappeler && c.aRappeler.depuis) || c.rappelFait;
+        if (!(c.aRappeler || c.rappelFait)) continue;
+        if (depuis && !dans(quand)) continue;
+        const b = boiteDe(c.id, quand);
+        if (b) fiche(b).pistes++;
+      }
+    });
+  }
+  const auj = todayStr();
+  const boites = [...B.values()].map((f) => {
+    const r = renfort.get(f.boite);
+    let jour = f.jourRodage;
+    if (r) {
+      f.quotaJour = capRenfort(r);
+      if (r.pause) f.pause = typeof r.pause === 'string' ? r.pause : 'en pause';
+      const d0 = r.depuis ? new Date(r.depuis + 'T00:00:00').getTime() : NaN;
+      jour = Number.isFinite(d0) ? Math.max(0, Math.round((new Date(auj + 'T00:00:00').getTime() - d0) / 86400000)) : null;
+    }
+    const tauxRebond = f.envois ? +((100 * f.rebonds) / f.envois).toFixed(1) : 0;
+    const joints = f.joints.size;
+    const reponses = f.repondants.size;
+    let etat = 'saine';
+    if (f.pause) etat = 'pause';
+    else if (f.envois >= 30 && tauxRebond > 3) etat = 'rebonds';
+    else if (jour != null && jour < 14) etat = 'rodage';
+    else if (f.envois >= 30 && tauxRebond >= 2) etat = 'surveiller';
+    return {
+      boite: f.boite, categorie: f.categorie,
+      campagnes: f.principaleDe.length ? f.principaleDe : [...f.campagnes],
+      quotaJour: f.quotaJour, envoyesAuj: f.envoyesAuj,
+      palier: (paliers[f.boite] && paliers[f.boite].palier) || null,
+      envois: f.envois, joints, reponses,
+      tauxReponse: joints ? +((100 * reponses) / joints).toFixed(1) : 0,
+      rebonds: f.rebonds, tauxRebond, pistes: f.pistes,
+      premierEnvoi: f.premierEnvoi, jourRodage: jour, etat, pause: f.pause || '',
+    };
+  });
+  const rang = { campagne: 0, renfort: 1 };
+  boites.sort((a, b) => rang[a.categorie] - rang[b.categorie] || b.envois - a.envois || a.boite.localeCompare(b.boite));
+  const somme = (liste) => {
+    const t = { boites: liste.length, quotaJour: 0, envoyesAuj: 0, envois: 0, joints: 0, reponses: 0, rebonds: 0, pistes: 0 };
+    for (const b of liste) for (const k of ['quotaJour', 'envoyesAuj', 'envois', 'joints', 'reponses', 'rebonds', 'pistes']) t[k] += b[k];
+    t.tauxReponse = t.joints ? +((100 * t.reponses) / t.joints).toFixed(1) : 0;
+    t.tauxRebond = t.envois ? +((100 * t.rebonds) / t.envois).toFixed(1) : 0;
+    return t;
+  };
+  return {
+    jours, boites,
+    categories: {
+      campagne: somme(boites.filter((b) => b.categorie === 'campagne')),
+      renfort: somme(boites.filter((b) => b.categorie === 'renfort')),
+    },
+    total: somme(boites),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3670,6 +3844,12 @@ async function handleApi(req, res, url) {
     return sendJSON(res, 200, { min: PALIER_MIN, max: PALIER_MAX, pas: PALIER_PAS, joursEntrePaliers: PALIER_JOURS, boites: lireBoites() });
   }
 
+  // Performance de chaque boîte (principales + renfort). ?jours=30 (0 = depuis le début)
+  if (p === '/api/boites/performance' && method === 'GET') {
+    const jours = Math.max(0, Number(url.searchParams.get('jours') ?? 30) || 0);
+    return sendJSON(res, 200, await performanceBoites(jours));
+  }
+
   // --- Boîtes de RENFORT (bassin partagé par toutes les campagnes) ---
   // Les mots de passe n'en ressortent jamais : seulement « présent / absent ».
   if (p === '/api/renfort' && method === 'GET') {
@@ -4304,6 +4484,10 @@ async function handleApi(req, res, url) {
       .sort((a, b) => new Date(b.quand) - new Date(a.quand))
       .slice(0, 100);
     return sendJSON(res, 200, { faits });
+  }
+  // Les rappelés de TOUTES les campagnes, avec leur type (acheteur / partenaire).
+  if (p === '/api/leads/faits/tous' && method === 'GET') {
+    return sendJSON(res, 200, { faits: await tousLesRappeles() });
   }
   // Interrupteur de la réponse auto « demander le numéro » (rodage → OFF au départ).
   if (p === '/api/leads/auto' && method === 'POST') {

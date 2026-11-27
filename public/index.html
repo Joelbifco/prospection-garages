@@ -44,7 +44,7 @@
   <!-- Bannière « garages à rappeler » : visible sur TOUS les onglets dès qu'il y
        a des leads, pour que ça saute aux yeux de toute l'équipe. -->
   <div id="rappel-banner" class="rappel-banner hidden" role="button" tabindex="0">
-    <span class="rappel-banner-txt">📞 <strong id="rappel-banner-n">0</strong> garage(s) à rappeler</span>
+    <span class="rappel-banner-txt">📞 <strong id="rappel-banner-n">0</strong> à rappeler (acheteurs et garages)</span>
     <span class="rappel-banner-cta">Voir →</span>
   </div>
 
@@ -216,10 +216,10 @@
     <section id="tab-rappels" class="tab">
       <div class="card">
         <div class="results-head">
-          <h2>📞 Garages à rappeler</h2>
+          <h2>📞 À rappeler : acheteurs et garages partenaires</h2>
           <button id="btn-rappels-refresh" class="primary">🔄 Rafraîchir</button>
         </div>
-        <p class="hint">Les garages intéressés dont on a le numéro. Un membre de l'équipe les appelle, puis coche « ✅ Rappelé » (mets ton nom une fois). La liste « Rappelés » montre qui a fait quoi, et quand.</p>
+        <p class="hint">Tous ceux qui ont répondu sans dire non et dont on a le numéro, <b>toutes campagnes confondues</b>. En haut les <b>acheteurs</b> (entreprises à qui on a offert des moteurs), en bas les <b>garages partenaires</b> (installateurs). Un membre de l'équipe appelle, puis coche « ✅ Rappelé » (mets ton nom une fois). La liste « Rappelés » montre qui a fait quoi, et quand.</p>
         <div id="rappels-list"></div>
       </div>
     </section>
@@ -272,6 +272,20 @@
         <h2>Par campagne</h2>
         <div class="table-wrap">
           <table id="res-campagnes"><thead></thead><tbody></tbody></table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="results-head">
+          <h2>Par boîte d'envoi</h2>
+          <div id="res-boites-filtres" class="res-filtres">
+            <button data-cat="toutes" class="primary">Toutes</button>
+            <button data-cat="campagne">Campagnes</button>
+            <button data-cat="renfort">Renfort</button>
+          </div>
+        </div>
+        <p class="hint">Chaque boîte qui envoie, sur la même période. « Aujourd'hui » = envoyés / quota du jour. Une réponse, un rebond ou une piste va à la boîte qui a écrit au contact en dernier. « Pistes » = réponses non négatives avec un numéro.</p>
+        <div class="table-wrap">
+          <table id="res-boites"><thead></thead><tbody></tbody></table>
         </div>
       </div>
       <div class="card">

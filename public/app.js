@@ -7,8 +7,10 @@ const esc = (s) =>
 // Campagne (section) courante — envoyée à chaque requête
 let currentCampaign = localStorage.getItem('campaign') || 'garages';
 
-async function api(path, method = 'GET', body) {
-  const opt = { method, headers: { 'Content-Type': 'application/json', 'X-Campaign': currentCampaign } };
+// `campagne` (facultatif) : agir sur une AUTRE campagne que celle affichée
+// (ex. cocher « Rappelé » depuis la liste d'appels de toutes les campagnes).
+async function api(path, method = 'GET', body, campagne) {
+  const opt = { method, headers: { 'Content-Type': 'application/json', 'X-Campaign': campagne || currentCampaign } };
   if (body) opt.body = JSON.stringify(body);
   const r = await fetch('/api' + path, opt);
   if (r.status === 401) {
@@ -378,6 +380,8 @@ async function loadResultats() {
     d.ventes.map((v) => `<tr><td>${new Date(v.date).toLocaleDateString('fr-CA')}</td><td>${esc(v.nom) || '—'}${v.facture ? ` <small style="color:var(--muted)">#${esc(v.facture)}</small>` : ''}</td><td>${esc(v.campagne)}</td><td class="num">${argent(v.montant)}</td><td class="num">${v.cout ? argent(v.montant - v.cout) : '—'}</td><td><small>${esc(v.methode)}${v.source === 'tableur' ? ' · tableur' : ''}</small></td><td>${v.premierEnvoi ? new Date(v.premierEnvoi).toLocaleDateString('fr-CA') : '—'}</td></tr>`).join('') ||
     '<tr><td colspan="7" style="color:var(--muted)">Aucune vente attribuée sur la période pour l\'instant.</td></tr>';
 
+  loadPerfBoites(jours).catch(() => {});
+
   const cfg = d.couts.config;
   $('#res-mailforge').value = cfg.mailforgeMensuel;
   $('#res-serveur').value = cfg.serveurMensuel;
@@ -394,6 +398,54 @@ async function loadResultats() {
     el.textContent = 'Le script du tableur n\'a encore rien envoyé.';
   }
 }
+// Tableau « Par boîte d'envoi » : les boîtes des campagnes et les boîtes de renfort,
+// chacune avec son quota du jour, ses réponses, ses rebonds et ses pistes.
+const ETATS_BOITE = {
+  saine: ['🟢 saine', 'ok'],
+  surveiller: ['🟡 à surveiller', 'contacté'],
+  rebonds: ['🔴 trop de rebonds', 'erreur'],
+  rodage: ['🌱 en rodage', 'nouveau'],
+  pause: ['⏸ arrêtée', 'invalide'],
+};
+let perfBoitesFiltre = 'toutes';
+let perfBoitesData = null;
+function renderPerfBoites() {
+  const d = perfBoitesData;
+  if (!d) return;
+  const thead = $('#res-boites thead');
+  const tbody = $('#res-boites tbody');
+  thead.innerHTML =
+    '<tr><th>Boîte</th><th>Sert à</th><th class="num">Aujourd’hui</th><th class="num">Envois</th><th class="num">Joints</th><th class="num">Réponses</th><th class="num">Taux</th><th class="num">Rebonds</th><th class="num">Pistes</th><th>État</th></tr>';
+  const ligne = (b) => {
+    const [txt, cls] = ETATS_BOITE[b.etat] || ETATS_BOITE.saine;
+    const sert = b.categorie === 'renfort' ? 'Renfort' + (b.campagnes.length ? ' → ' + b.campagnes.join(', ') : '') : b.campagnes.join(', ');
+    return `<tr><td>${esc(b.boite)}</td><td><small>${esc(sert)}</small></td><td class="num">${b.envoyesAuj} / ${b.quotaJour}</td><td class="num">${b.envois}</td><td class="num">${b.joints}</td><td class="num">${b.reponses}</td><td class="num">${b.joints ? b.tauxReponse + ' %' : '—'}</td><td class="num">${b.rebonds}${b.envois ? ` <small>(${b.tauxRebond} %)</small>` : ''}</td><td class="num"><b>${b.pistes}</b></td><td><span class="pill ${cls}" title="${esc(b.pause || '')}">${txt}</span></td></tr>`;
+  };
+  const sousTotal = (titre, t) =>
+    `<tr class="res-groupe"><td colspan="2"><b>${titre}</b> — ${t.boites} boîte(s)</td><td class="num"><b>${t.envoyesAuj} / ${t.quotaJour}</b></td><td class="num"><b>${t.envois}</b></td><td class="num"><b>${t.joints}</b></td><td class="num"><b>${t.reponses}</b></td><td class="num"><b>${t.joints ? t.tauxReponse + ' %' : '—'}</b></td><td class="num"><b>${t.rebonds}</b>${t.envois ? ` <small>(${t.tauxRebond} %)</small>` : ''}</td><td class="num"><b>${t.pistes}</b></td><td></td></tr>`;
+  const groupes = [
+    ['campagne', '📬 Boîtes des campagnes'],
+    ['renfort', '📮 Boîtes de renfort'],
+  ].filter(([k]) => perfBoitesFiltre === 'toutes' || perfBoitesFiltre === k);
+  let html = '';
+  for (const [k, titre] of groupes) {
+    const ls = d.boites.filter((b) => b.categorie === k);
+    if (!ls.length) continue;
+    html += sousTotal(titre, d.categories[k]) + ls.map(ligne).join('');
+  }
+  if (perfBoitesFiltre === 'toutes' && d.boites.length) html += sousTotal('Toutes les boîtes', d.total);
+  tbody.innerHTML = html || '<tr><td colspan="10" style="color:var(--muted)">Aucune boîte n’a envoyé sur la période.</td></tr>';
+  $$('#res-boites-filtres button').forEach((b) => b.classList.toggle('primary', b.dataset.cat === perfBoitesFiltre));
+}
+async function loadPerfBoites(jours) {
+  if (!$('#res-boites')) return;
+  perfBoitesData = await api('/boites/performance?jours=' + jours);
+  renderPerfBoites();
+}
+$$('#res-boites-filtres button').forEach((b) =>
+  b.addEventListener('click', () => { perfBoitesFiltre = b.dataset.cat; renderPerfBoites(); })
+);
+
 $('#res-jours').addEventListener('change', loadResultats);
 $('#btn-res-couts').addEventListener('click', async () => {
   await api('/resultats/config', 'POST', {
@@ -680,45 +732,59 @@ $('#btn-check-replies').addEventListener('click', async () => {
 function nomRappeleur() {
   try { return localStorage.getItem('rappeleur') || ''; } catch { return ''; }
 }
+// Deux catégories (demande de Joel, 27 nov. 2026), TOUTES campagnes confondues :
+//  - acheteurs : entreprises à qui on offre des moteurs (12 campagnes) ;
+//  - garages partenaires : la campagne « Garages » (installateurs).
+const TYPES_PISTE = [
+  { key: 'acheteur', titre: '🛒 Acheteurs', sous: 'veulent un moteur ou une transmission', vide: 'Aucun acheteur à rappeler pour l’instant. 👍' },
+  { key: 'partenaire', titre: '🔧 Garages partenaires', sous: 'veulent installer pour nous', vide: 'Aucun garage partenaire à rappeler pour l’instant. 👍' },
+];
 function renderLeadsPanneau(data, faitsData) {
   const leads = (data && data.leads) || [];
   const faits = (faitsData && faitsData.faits) || [];
   const auto = !!(data && data.autoActif);
   const fmt = (d) => d ? new Date(d).toLocaleString('fr-CA', { dateStyle: 'short', timeStyle: 'short' }) : '';
-  const cartes = leads.length
-    ? leads.map((l) => `
-      <div class="lead-carte" data-id="${esc(l.contactId)}">
+  const carte = (l) => `
+      <div class="lead-carte lead-${esc(l.type || 'partenaire')}" data-id="${esc(l.contactId)}">
         <div class="lead-h">
-          <span class="lead-nom">${esc(l.name) || esc(l.email) || 'Garage'}</span>
+          <span class="lead-nom">${esc(l.name) || esc(l.email) || 'Sans nom'}</span>
           ${l.zone ? `<span class="lead-zone">${esc(l.zone)}</span>` : ''}
         </div>
+        ${l.campagneNom ? `<div class="lead-camp">${esc(l.campagneNom)}</div>` : ''}
         <a class="lead-tel" href="tel:${esc(String(l.tel).replace(/[^\d+]/g, ''))}">📞 ${esc(l.tel)}</a>
         ${l.sujet ? `<div class="lead-sujet">${esc(l.sujet)}</div>` : ''}
-        <button class="lead-fait" data-id="${esc(l.contactId)}">✅ Rappelé</button>
-      </div>`).join('')
-    : '<p class="rep-vide" style="text-align:left">Aucun garage à rappeler pour l’instant. 👍</p>';
+        <button class="lead-fait" data-id="${esc(l.contactId)}" data-camp="${esc(l.campagne || '')}">✅ Rappelé</button>
+      </div>`;
+  const blocs = TYPES_PISTE.map((t) => {
+    const ls = leads.filter((l) => (l.type || 'partenaire') === t.key);
+    return `
+    <div class="leads-type">
+      <h4 class="leads-type-titre">${t.titre} <span class="leads-n">${ls.length}</span> <small>${t.sous}</small></h4>
+      <div class="leads-corps">${ls.length ? ls.map(carte).join('') : `<p class="rep-vide" style="text-align:left">${t.vide}</p>`}</div>
+    </div>`;
+  }).join('');
   const faitsHtml = faits.length
     ? faits.map((f) => `
       <div class="fait-ligne" data-id="${esc(f.contactId)}">
-        <span class="fait-nom">${esc(f.name) || esc(f.email) || 'Garage'}</span>
+        <span class="fait-nom">${f.type === 'acheteur' ? '🛒' : '🔧'} ${esc(f.name) || esc(f.email) || 'Sans nom'}</span>
         <span class="fait-tel">${esc(f.tel) || ''}</span>
         <span class="fait-meta">✅ ${f.par ? 'par ' + esc(f.par) + ' · ' : ''}${esc(fmt(f.quand))}</span>
-        <button class="fait-undo" data-id="${esc(f.contactId)}" title="Remettre à rappeler">↩</button>
+        <button class="fait-undo" data-id="${esc(f.contactId)}" data-camp="${esc(f.campagne || '')}" title="Remettre à rappeler">↩</button>
       </div>`).join('')
     : '<p class="rep-vide" style="text-align:left">Rien encore.</p>';
   return `
   <section class="leads-panneau card ${leads.length ? 'leads-chaud' : ''}">
     <div class="leads-tete">
-      <h3 style="margin:0">📞 À rappeler <span class="leads-n">${leads.length}</span></h3>
+      <h3 style="margin:0">📞 À rappeler <span class="leads-n">${leads.length}</span> <small style="font-weight:400;color:var(--muted)">toutes les campagnes</small></h3>
       <div class="leads-outils">
-        <input id="rappeleur" class="rappeleur" placeholder="Ton nom" value="${esc(nomRappeleur())}" title="Pour le suivi : qui rappelle ce garage (retenu sur cet appareil).">
-        <label class="leads-switch" title="Quand un garage intéressé ne laisse pas de numéro, répondre tout seul pour le demander. Rodage : laisse OFF tant que tu n’as pas vu les premières passer.">
+        <input id="rappeleur" class="rappeleur" placeholder="Ton nom" value="${esc(nomRappeleur())}" title="Pour le suivi : qui rappelle (retenu sur cet appareil).">
+        <label class="leads-switch" title="Pour la campagne affichée : quand un contact intéressé ne laisse pas de numéro, répondre tout seul pour le demander. Rodage : laisse OFF tant que tu n’as pas vu les premières passer.">
           <input type="checkbox" id="leads-auto" ${auto ? 'checked' : ''}>
           <span>Réponse auto « demander le numéro »</span>
         </label>
       </div>
     </div>
-    <div class="leads-corps">${cartes}</div>
+    ${blocs}
     <details class="faits-bloc"${faits.length ? '' : ' hidden'}>
       <summary>✅ Rappelés <span class="faits-n">${faits.length}</span></summary>
       <div class="faits-liste">${faitsHtml}</div>
@@ -751,7 +817,7 @@ function wireLeadsPanneau() {
       const par = (document.getElementById('rappeleur')?.value || '').trim();
       try { localStorage.setItem('rappeleur', par); } catch {}
       try {
-        await api('/leads/fait', 'POST', { contactId: btn.dataset.id, par });
+        await api('/leads/fait', 'POST', { contactId: btn.dataset.id, par }, btn.dataset.camp || undefined);
         await loadRappels();   // recharge À rappeler + Rappelés
         rafraichirRappels();   // maj bannière + compteur d'onglet
         toast('Marqué rappelé', 'ok');
@@ -765,7 +831,7 @@ function wireLeadsPanneau() {
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       try {
-        await api('/leads/refaire', 'POST', { contactId: btn.dataset.id });
+        await api('/leads/refaire', 'POST', { contactId: btn.dataset.id }, btn.dataset.camp || undefined);
         await loadRappels();
         rafraichirRappels();
         toast('Remis à rappeler', 'info');
@@ -784,8 +850,13 @@ async function loadRappels() {
   if (!box) return;
   let dataLeads = { leads: [], autoActif: false };
   let dataFaits = { faits: [] };
-  try { dataLeads = await api('/leads'); } catch { /* pas bloquant */ }
-  try { dataFaits = await api('/leads/faits'); } catch { /* pas bloquant */ }
+  // Toutes les campagnes d'un coup : acheteurs et garages partenaires côte à côte.
+  // L'interrupteur « réponse auto » reste celui de la campagne affichée.
+  try {
+    const [tous, courante] = await Promise.all([api('/leads/tous'), api('/leads')]);
+    dataLeads = { leads: (tous && tous.leads) || [], autoActif: !!(courante && courante.autoActif) };
+  } catch { /* pas bloquant */ }
+  try { dataFaits = await api('/leads/faits/tous'); } catch { /* pas bloquant */ }
   box.innerHTML = renderLeadsPanneau(dataLeads, dataFaits) + renderCalendrierBloc();
   wireLeadsPanneau();
   wireCalendrierBloc();
@@ -1375,7 +1446,7 @@ $('#btn-test-mail').addEventListener('click', async () => {
 async function rafraichirRappels() {
   let n = 0;
   try {
-    const d = await api('/leads');
+    const d = await api('/leads/tous'); // toutes les campagnes, pas seulement celle affichée
     n = ((d && d.leads) || []).length;
   } catch { return; }
   const badge = document.getElementById('tab-rappel-badge');

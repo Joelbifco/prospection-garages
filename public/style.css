@@ -231,6 +231,14 @@ a:hover { text-decoration: underline; }
 .leads-switch input { width: 16px; height: 16px; cursor: pointer; }
 .leads-corps { display: flex; gap: 10px; flex-wrap: wrap; }
 .lead-carte { background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--ok); border-radius: 10px; padding: 12px; flex: 0 1 240px; min-width: 210px; display: flex; flex-direction: column; gap: 6px; }
+.lead-carte.lead-acheteur { border-left-color: var(--accent); }
+.lead-camp { color: var(--muted); font-size: 11px; }
+.leads-type { margin-top: 14px; }
+.leads-type-titre { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.leads-type-titre small { color: var(--muted); font-weight: 400; font-size: 12px; }
+.res-filtres { display: flex; gap: 6px; flex-wrap: wrap; }
+.res-filtres button { padding: 5px 12px; font-size: 13px; }
+tr.res-groupe td { background: var(--panel-2); border-top: 2px solid var(--line); }
 .lead-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .lead-nom { font-weight: 700; font-size: 14px; }
 .lead-zone { color: var(--muted); font-size: 12px; white-space: nowrap; }
