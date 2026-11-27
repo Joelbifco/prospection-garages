@@ -1048,6 +1048,45 @@ const BOITES_FILE = path.join(DATA_DIR, 'boites.json');
 function lireBoites() {
   try { return JSON.parse(readFileSync(BOITES_FILE, 'utf8')); } catch { return {}; }
 }
+// ---------------------------------------------------------------------------
+//  Rebonds « mous » et « durs » (27 nov. 2026, « go » de Joel).
+//  Un avis de non-remise n'est PAS toujours une adresse morte : la moitié de nos
+//  « rebonds » étaient des retards expirés (451 4.4.7) ou des boîtes pleines.
+//  - DUR  (adresse inexistante, blocage, raison illisible) : le contact est mis de
+//    côté tout de suite et le rebond compte dans la santé de la boîte.
+//  - MOU  (retard, boîte pleine) : ne compte pas dans la santé de la boîte, et le
+//    contact reste en jeu ; au 2e courriel non livré, il est mis de côté quand même.
+// ---------------------------------------------------------------------------
+function rebondMou(b) { return !!b && (b.type === 'temporaire' || b.type === 'plein'); }
+function rebondDur(b) { return !rebondMou(b); }
+const REBONDS_MOUS_MAX = 2; // courriels non livrés (mous) avant la mise de côté
+// Nombre de COURRIELS distincts d'un contact qui ont reçu un avis mou. Un même
+// courriel reçoit souvent deux avis (« en retard », puis « abandonné ») : ça fait un.
+// `tempsEnvois` : dates (ms) des envois réussis au contact, triées.
+function courrielsNonLivres(contactId, bounces, tempsEnvois) {
+  const vus = new Set();
+  for (const b of bounces) {
+    if (b.contactId !== contactId || !rebondMou(b)) continue;
+    const t = new Date(b.date).getTime();
+    let k = -1;
+    for (let i = 0; i < tempsEnvois.length; i++) { if (tempsEnvois[i] <= t) k = i; else break; }
+    vus.add(k);
+  }
+  return vus.size;
+}
+// Microsoft grand public (hotmail, outlook, live, msn) : 23 % de nos courriels n'y
+// sont jamais livrés (1,3 % ailleurs). On met ces adresses DE CÔTÉ — rien n'est
+// effacé ni marqué — le temps de régler ça avec Mailforge. Pour les remettre en
+// envoi : créer le fichier data/microsoft-grand-public.ok (aucun redémarrage).
+const MS_GRAND_PUBLIC_RE = /@(hotmail|outlook|live|msn)\.[a-z.]+$/i;
+const MS_OK_FILE = path.join(DATA_DIR, 'microsoft-grand-public.ok');
+function microsoftMisDeCote() { return !existsSync(MS_OK_FILE); }
+// Renvoie un filtre de contacts : faux pour une adresse Microsoft grand public
+// tant qu'elles sont mises de côté.
+function horsMicrosoft() {
+  const pause = microsoftMisDeCote();
+  return (c) => !(pause && MS_GRAND_PUBLIC_RE.test(String((c && c.email) || '').trim()));
+}
 function palierBoite(boite) {
   const b = lireBoites()[String(boite || '').trim().toLowerCase()];
   const p = Number(b && b.palier) || PALIER_MIN;
@@ -1069,7 +1108,8 @@ async function santeBoite(boite) {
       else if (DESTINATAIRE_REFUSE_RE.test(String(x.error || ''))) rebonds++;
     }
     const bounces = await campaignCtx.run(c.id, () => load('bounces'));
-    rebonds += bounces.filter((b) => new Date(b.date).getTime() >= depuis && String(b.boite || principale).toLowerCase() === boite).length;
+    // Seulement les rebonds DURS : un retard ou une boîte pleine ne dit rien de la boîte.
+    rebonds += bounces.filter((b) => rebondDur(b) && new Date(b.date).getTime() >= depuis && String(b.boite || principale).toLowerCase() === boite).length;
   }
   return { ok, rebonds, fatales, taux: ok ? rebonds / ok : 0 };
 }
@@ -1711,6 +1751,7 @@ function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
   const delaiMs = Math.max(0, Number(auto.relanceDelaiJours ?? 3)) * 86400000;
   const now = Date.now();
   const finis = new Set(['nouveau', 'répondu', 'invalide', 'partenaire']);
+  const pasMicrosoft = horsMicrosoft();
   const parContact = new Map();
   for (const s of sends) {
     if (s.status !== 'ok' || !s.contactId) continue;
@@ -1720,6 +1761,7 @@ function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
   const cibles = [];
   for (const c of contacts) {
     if (!c.email || finis.has(c.status)) continue; // pas contacté, ou terminé
+    if (!pasMicrosoft(c)) continue; // hotmail/outlook/live mis de côté
     const envois = parContact.get(c.id) || [];
     const nb = envois.length;
     if (nb < 1 || nb > relTpls.length) continue; // 0 = pas contacté ; trop = relances finies
@@ -1757,7 +1799,8 @@ async function envoyerParRenfort(b, max, relancesSeulement = false) {
   };
   let ok = 0, tentes = 0, fatal = '', touche = false;
   if (!relancesSeulement) {
-    const cibles = contacts.filter((c) => c.email && c.status === 'nouveau' && c.segment !== 'desabonne').slice(0, max);
+    const pasMicrosoft = horsMicrosoft();
+    const cibles = contacts.filter((c) => c.email && c.status === 'nouveau' && c.segment !== 'desabonne' && pasMicrosoft(c)).slice(0, max);
     if (cibles.length) {
       touche = true;
       const out = await deliverToContacts(sb, tpl, cibles, sends, contacts);
@@ -1814,7 +1857,7 @@ async function runRenfortOnce() {
       let cible = null;
       for (const c of enMarche) {
         const cs = await campaignCtx.run(c.id, () => load('contacts'));
-        const n = cs.filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').length;
+        const n = cs.filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').filter(horsMicrosoft()).length;
         if (n > 0 && (!cible || n > cible.n)) cible = { c, n };
       }
       if (!cible) break;
@@ -1901,7 +1944,8 @@ async function runSendOnce(force = false) {
 
   // Jamais aux désabonnés : un contact « desabonne » est verrouillé en envoi,
   // même s'il est encore « nouveau » ou re-ratissé plus tard (demande de Joel, 9 nov 2026).
-  const isNew = (c) => c.email && c.status === 'nouveau' && c.segment !== 'desabonne';
+  const pasMicrosoft = horsMicrosoft(); // hotmail/outlook/live mis de côté (27 nov. 2026)
+  const isNew = (c) => c.email && c.status === 'nouveau' && c.segment !== 'desabonne' && pasMicrosoft(c);
   const targets = contacts.filter(isNew).slice(0, Math.max(0, remaining));
   let results = [];
   let fatal = '';
@@ -2042,7 +2086,7 @@ async function runHarvestOnce(force = false) {
     const contacts = await load('contacts');
     // URGENCE : si cette campagne est à court de contacts frais, on DÉBRIDE Google
     // (dépense au-delà de la part du jour, jusqu'au plafond mensuel) pour la refaire.
-    const reserveFraiche = contacts.filter((c) => c.email && c.status === 'nouveau').length;
+    const reserveFraiche = contacts.filter((c) => c.email && c.status === 'nouveau').filter(horsMicrosoft()).length;
     const seuilUrgence = Number(auto.seuilReserveUrgence) || 100;
     const aUneCle = !!(settings.googleApiKey && String(settings.googleApiKey).trim());
     harvestUrgent = aUneCle && googlePermis() && reserveFraiche < seuilUrgence;
@@ -2460,12 +2504,14 @@ async function performanceBoites(jours) {
   const B = new Map();
   const raisons = {};  // type de rebond → nombre, sur la période
   const exemples = {}; // type → quelques phrases de serveurs, pour comprendre
+  let remis = 0;      // contacts remis en jeu (écartés à tort par un rebond mou)
+  let microsoft = 0;  // adresses hotmail/outlook/live encore en jeu, mises de côté
   const fiche = (b) => {
     if (!B.has(b)) {
       B.set(b, {
         boite: b, categorie: renfort.has(b) ? 'renfort' : 'campagne', principaleDe: [], campagnes: new Set(),
         quotaJour: 0, envoyesAuj: 0, envois: 0, joints: new Set(), repondants: new Set(), rebonds: 0, bloques: 0,
-        pistes: 0, premierEnvoi: null, pause: '', jourRodage: null,
+        retards: 0, pistes: 0, premierEnvoi: null, pause: '', jourRodage: null,
       });
     }
     return B.get(b);
@@ -2531,13 +2577,17 @@ async function performanceBoites(jours) {
         const b = String(x.boite || principale).trim().toLowerCase();
         if (!b) continue;
         const f = fiche(b);
-        f.rebonds++;
+        // Rebonds = les DURS seulement (comme la santé de la boîte) ; les retards et
+        // boîtes pleines sont comptés à part.
+        if (rebondDur(x)) f.rebonds++; else f.retards++;
         const ty = x.type || 'nonLu'; // nonLu = rebond d'avant la lecture des raisons
         raisons[ty] = (raisons[ty] || 0) + 1;
         if (ty === 'bloque') f.bloques++;
         if (x.raison && (exemples[ty] = exemples[ty] || []).length < 6 && !exemples[ty].includes(x.raison)) exemples[ty].push(x.raison);
       }
       for (const c of contacts) {
+        if (c.remisLe) remis++;
+        if (c.email && (c.status === 'nouveau' || c.status === 'contacté') && MS_GRAND_PUBLIC_RE.test(String(c.email).trim())) microsoft++;
         // Piste = réponse non négative avec un numéro (à rappeler, ou déjà rappelée).
         const quand = (c.aRappeler && c.aRappeler.depuis) || c.rappelFait;
         if (!(c.aRappeler || c.rappelFait)) continue;
@@ -2572,21 +2622,22 @@ async function performanceBoites(jours) {
       palier: (paliers[f.boite] && paliers[f.boite].palier) || null,
       envois: f.envois, joints, reponses,
       tauxReponse: joints ? +((100 * reponses) / joints).toFixed(1) : 0,
-      rebonds: f.rebonds, bloques: f.bloques, tauxRebond, pistes: f.pistes,
+      rebonds: f.rebonds, bloques: f.bloques, retards: f.retards, tauxRebond, pistes: f.pistes,
       premierEnvoi: f.premierEnvoi, jourRodage: jour, etat, pause: f.pause || '',
     };
   });
   const rang = { campagne: 0, renfort: 1 };
   boites.sort((a, b) => rang[a.categorie] - rang[b.categorie] || b.envois - a.envois || a.boite.localeCompare(b.boite));
   const somme = (liste) => {
-    const t = { boites: liste.length, quotaJour: 0, envoyesAuj: 0, envois: 0, joints: 0, reponses: 0, rebonds: 0, bloques: 0, pistes: 0 };
-    for (const b of liste) for (const k of ['quotaJour', 'envoyesAuj', 'envois', 'joints', 'reponses', 'rebonds', 'bloques', 'pistes']) t[k] += b[k];
+    const t = { boites: liste.length, quotaJour: 0, envoyesAuj: 0, envois: 0, joints: 0, reponses: 0, rebonds: 0, bloques: 0, retards: 0, pistes: 0 };
+    for (const b of liste) for (const k of ['quotaJour', 'envoyesAuj', 'envois', 'joints', 'reponses', 'rebonds', 'bloques', 'retards', 'pistes']) t[k] += b[k];
     t.tauxReponse = t.joints ? +((100 * t.reponses) / t.joints).toFixed(1) : 0;
     t.tauxRebond = t.envois ? +((100 * t.rebonds) / t.envois).toFixed(1) : 0;
     return t;
   };
   return {
     jours, boites, raisons, exemples,
+    remis, microsoft: { misDeCote: microsoftMisDeCote(), contacts: microsoft },
     categories: {
       campagne: somme(boites.filter((b) => b.categorie === 'campagne')),
       renfort: somme(boites.filter((b) => b.categorie === 'renfort')),
@@ -2634,6 +2685,72 @@ function raisonRebond(texte) {
   return { type, code, raison };
 }
 
+// Dates des envois réussis par contact (triées) et contacts refusés à l'envoi.
+function indexEnvois(sends) {
+  const tempsEnvois = new Map();
+  const refuseALEnvoi = new Set();
+  for (const s of sends) {
+    if (!s.contactId) continue;
+    if (s.status === 'ok') {
+      if (!tempsEnvois.has(s.contactId)) tempsEnvois.set(s.contactId, []);
+      tempsEnvois.get(s.contactId).push(new Date(s.at).getTime());
+    } else if (DESTINATAIRE_REFUSE_RE.test(String(s.error || ''))) refuseALEnvoi.add(s.contactId);
+  }
+  for (const l of tempsEnvois.values()) l.sort((a, b) => a - b);
+  return { tempsEnvois, refuseALEnvoi };
+}
+
+// Remise en jeu des contacts écartés À TORT (27 nov. 2026, « go » de Joel) : marqués
+// « invalide » alors que tous leurs avis sont MOUS (retard, boîte pleine) et qu'un
+// seul de leurs courriels n'a pas été livré. On ne touche pas à ceux qui ont une
+// autre raison d'être écartés (boîte morte selon MillionVerifier, adresse refusée à
+// l'envoi, jamais joints), ni deux fois au même contact (si quelqu'un l'écarte à la
+// main ensuite, on respecte ça). Mute `contacts` ; renvoie le nombre de remis.
+function remettreEcartesATort(contacts, bounces, { tempsEnvois, refuseALEnvoi }) {
+  const avis = new Map(); // contact → ses rebonds
+  for (const b of bounces) {
+    if (!b.contactId) continue;
+    if (!avis.has(b.contactId)) avis.set(b.contactId, []);
+    avis.get(b.contactId).push(b);
+  }
+  let remis = 0;
+  for (const c of contacts) {
+    if (c.status !== 'invalide' || c.remisLe) continue;
+    const l = avis.get(c.id);
+    if (!l || !l.every((b) => b.type && rebondMou(b))) continue; // un rebond dur, ou pas encore relu
+    if (c.mvVerdict === 'invalide' || refuseALEnvoi.has(c.id)) continue;
+    const envois = tempsEnvois.get(c.id) || [];
+    if (!envois.length) continue; // jamais joint : écarté pour une autre raison (pas de MX…)
+    if (courrielsNonLivres(c.id, bounces, envois) >= REBONDS_MOUS_MAX) continue;
+    c.status = 'contacté';
+    c.remisLe = todayStr();
+    remis++;
+  }
+  return remis;
+}
+
+// Passage UNIQUE au démarrage (marqueur-fichier) : remet tout de suite en jeu les
+// contacts déjà écartés à tort, sans attendre la prochaine lecture de chaque boîte.
+async function remiseRebondsMousV1() {
+  const marqueur = path.join(DATA_DIR, 'remise-rebonds-mous-v1.done');
+  if (existsSync(marqueur)) return;
+  let total = 0;
+  for (const camp of CAMPAIGNS) {
+    try {
+      await campaignCtx.run(camp.id, async () => {
+        const [contacts, bounces, sends] = await Promise.all([load('contacts'), load('bounces'), load('sends')]);
+        if (!contacts.length || !bounces.length) return;
+        const n = remettreEcartesATort(contacts, bounces, indexEnvois(sends));
+        if (n) { await save('contacts', contacts); total += n; }
+      });
+    } catch (e) {
+      console.error(`  ⚠  Remise des rebonds mous ${camp.id} : ${e.message}`);
+    }
+  }
+  try { await writeFile(marqueur, new Date().toISOString(), 'utf8'); } catch {}
+  console.log(`  ↩️  Rebonds mous : ${total} contact(s) remis en jeu (retard ou boîte pleine, pas une adresse morte).`);
+}
+
 // ---------------------------------------------------------------------------
 //  Réponses : lire la boîte Gmail (IMAP) et repérer les garages qui ont répondu
 // ---------------------------------------------------------------------------
@@ -2654,11 +2771,14 @@ async function checkReplies(renfort) {
 
   const client = new ImapFlow({ host, port, secure: true, auth: { user, pass }, logger: false });
   client.on('error', () => {}); // timeout/déconnexion IMAP : on ignore, ne pas planter
-  const [contacts, replies, bounces] = await Promise.all([
+  const [contacts, replies, bounces, sendsLus] = await Promise.all([
     load('contacts'),
     load('replies'),
     load('bounces'),
+    load('sends'),
   ]);
+  const idxEnvois = indexEnvois(sendsLus);
+  const { tempsEnvois } = idxEnvois;
   const byEmail = new Map(contacts.filter((c) => c.email).map((c) => [c.email.toLowerCase(), c]));
   const seen = new Set(replies.map((r) => r.messageId).filter(Boolean));
   const seenBounce = new Set(bounces.map((b) => b.messageId).filter(Boolean));
@@ -2822,8 +2942,11 @@ async function checkReplies(renfort) {
             code: pourquoi.code,
             raison: pourquoi.raison,
           });
+          // Mise de côté : tout de suite pour un rebond DUR ; pour un rebond MOU
+          // (retard, boîte pleine), seulement au 2e courriel non livré.
           const idx = contacts.findIndex((c) => c.id === hit.id);
-          if (idx >= 0) contacts[idx].status = 'invalide';
+          const nonLivres = courrielsNonLivres(hit.id, bounces, tempsEnvois.get(hit.id) || []);
+          if (idx >= 0 && (rebondDur(pourquoi) || nonLivres >= REBONDS_MOUS_MAX)) contacts[idx].status = 'invalide';
           bounceHits++;
         }
       }
@@ -2847,6 +2970,9 @@ async function checkReplies(renfort) {
   } finally {
     await client.logout().catch(() => {});
   }
+  // Vaut aussi pour les vieux rebonds, au fur et à mesure que leur raison est relue.
+  const remis = remettreEcartesATort(contacts, bounces, idxEnvois);
+  if (remis) console.log(`  ↩️  ${currentCampaign()} : ${remis} contact(s) remis en jeu (rebond mou, pas une adresse morte)`);
   await Promise.all([save('replies', replies), save('contacts', contacts), save('bounces', bounces)]);
 
   // Réponse auto « donnez-nous votre meilleur numéro » aux leads SANS numéro.
@@ -4757,6 +4883,7 @@ setTimeout(() => reclasserSegmentsV1().catch((e) => console.error('  ⚠  Reclas
 // verse dans « À rappeler » les garages déjà intéressés avec un numéro. Après le
 // reclassement (pour ne jamais rappeler un refus), une seule fois, non bloquant.
 setTimeout(() => rattrapageLeadsV1().catch((e) => console.error('  ⚠  Rattrapage leads :', e.message)), 12000);
+setTimeout(() => remiseRebondsMousV1().catch((e) => console.error('  ⚠  Remise des rebonds mous :', e.message)), 16000);
 
 // Exécute une tâche pour CHAQUE campagne, chacune dans son propre contexte.
 function forEachCampaign(fn) {
@@ -4831,7 +4958,7 @@ async function autoTick() {
     for (const camp of CAMPAIGNS) {
       try {
         const cs = await campaignCtx.run(camp.id, () => load('contacts'));
-        reserve.set(camp.id, cs.filter((c) => c.email && c.status === 'nouveau').length);
+        reserve.set(camp.id, cs.filter((c) => c.email && c.status === 'nouveau').filter(horsMicrosoft()).length);
       } catch { reserve.set(camp.id, 0); }
     }
     const parReserve = [...CAMPAIGNS].sort((a, b) => reserve.get(a.id) - reserve.get(b.id));

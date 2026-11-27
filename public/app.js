@@ -419,7 +419,7 @@ function renderPerfBoites() {
   const ligne = (b) => {
     const [txt, cls] = ETATS_BOITE[b.etat] || ETATS_BOITE.saine;
     const sert = b.categorie === 'renfort' ? 'Renfort' + (b.campagnes.length ? ' → ' + b.campagnes.join(', ') : '') : b.campagnes.join(', ');
-    return `<tr><td>${esc(b.boite)}</td><td><small>${esc(sert)}</small></td><td class="num">${b.envoyesAuj} / ${b.quotaJour}</td><td class="num">${b.envois}</td><td class="num">${b.joints}</td><td class="num">${b.reponses}</td><td class="num">${b.joints ? b.tauxReponse + ' %' : '—'}</td><td class="num">${b.rebonds}${b.envois ? ` <small>(${b.tauxRebond} %)</small>` : ''}${b.bloques ? `<br><small style="color:var(--danger)">dont ${b.bloques} bloqué(s)</small>` : ''}</td><td class="num"><b>${b.pistes}</b></td><td><span class="pill ${cls}" title="${esc(b.pause || '')}">${txt}</span></td></tr>`;
+    return `<tr><td>${esc(b.boite)}</td><td><small>${esc(sert)}</small></td><td class="num">${b.envoyesAuj} / ${b.quotaJour}</td><td class="num">${b.envois}</td><td class="num">${b.joints}</td><td class="num">${b.reponses}</td><td class="num">${b.joints ? b.tauxReponse + ' %' : '—'}</td><td class="num">${b.rebonds}${b.envois ? ` <small>(${b.tauxRebond} %)</small>` : ''}${b.bloques ? `<br><small style="color:var(--danger)">dont ${b.bloques} bloqué(s)</small>` : ''}${b.retards ? `<br><small style="color:var(--muted)">+ ${b.retards} retard(s), non comptés</small>` : ''}</td><td class="num"><b>${b.pistes}</b></td><td><span class="pill ${cls}" title="${esc(b.pause || '')}">${txt}</span></td></tr>`;
   };
   const sousTotal = (titre, t) =>
     `<tr class="res-groupe"><td colspan="2"><b>${titre}</b> — ${t.boites} boîte(s)</td><td class="num"><b>${t.envoyesAuj} / ${t.quotaJour}</b></td><td class="num"><b>${t.envois}</b></td><td class="num"><b>${t.joints}</b></td><td class="num"><b>${t.reponses}</b></td><td class="num"><b>${t.joints ? t.tauxReponse + ' %' : '—'}</b></td><td class="num"><b>${t.rebonds}</b>${t.envois ? ` <small>(${t.tauxRebond} %)</small>` : ''}</td><td class="num"><b>${t.pistes}</b></td><td></td></tr>`;
@@ -441,14 +441,18 @@ function renderPerfBoites() {
   const noms = [
     ['adresse', 'adresse inexistante'],
     ['bloque', 'bloqué par le serveur du destinataire'],
-    ['plein', 'boîte pleine'],
-    ['temporaire', 'retard (pas un vrai rebond)'],
+    ['plein', 'boîte pleine (non compté)'],
+    ['temporaire', 'retard (non compté)'],
     ['inconnu', 'raison illisible'],
     ['nonLu', 'pas encore relu'],
   ];
   const morceaux = noms.filter(([k]) => r[k]).map(([k, nom]) => `<b>${r[k]}</b> ${nom}`);
   const el = $('#res-boites-raisons');
-  if (el) el.innerHTML = morceaux.length ? 'Raisons des rebonds sur la période : ' + morceaux.join(' · ') : '';
+  const notes = [];
+  if (morceaux.length) notes.push('Avis de non-remise sur la période : ' + morceaux.join(' · ') + '. Seuls les vrais rebonds (adresse inexistante, blocage, raison illisible) comptent dans le taux et dans la santé d’une boîte.');
+  if (d.microsoft && d.microsoft.misDeCote && d.microsoft.contacts) notes.push(`<b>${d.microsoft.contacts}</b> adresse(s) hotmail / outlook / live mises de côté : Microsoft ne livre pas près du quart de nos courriels.`);
+  if (d.remis) notes.push(`<b>${d.remis}</b> contact(s) remis en jeu après un retard pris à tort pour une adresse morte.`);
+  if (el) el.innerHTML = notes.join('<br>');
 }
 async function loadPerfBoites(jours) {
   if (!$('#res-boites')) return;
