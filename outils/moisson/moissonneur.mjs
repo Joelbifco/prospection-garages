@@ -192,6 +192,16 @@ function niche(txt) {
   return best;
 }
 
+const sansAccents = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const MOTS_GENERIQUES = /^(garage|garages|auto|autos|automobile|automobiles|mecanique|pneus?|services?|centre|inc|ltee|enr|les|des|du|de|la|le|et|carrosserie|debosselage|station|transmissions?|express|plus|pro|st|ste|saint|sainte|cie|groupe|atelier|entreprises?|reparation|repair|car|tire|tires|shop|the|and)$/;
+function correspond(txt, g) {
+  const t = sansAccents(txt);
+  const mots = sansAccents(g.nomAttendu).split(/[^a-z0-9]+/).filter((m) => m.length >= 4 && !MOTS_GENERIQUES.test(m));
+  if (mots.some((m) => t.includes(m))) return true;
+  const tel = String(g.telAttendu || '').replace(/\D/g, '').slice(-7);
+  return tel.length === 7 && t.replace(/\D/g, '').includes(tel);
+}
+
 // --- Traiter UN site -----------------------------------------------------------
 async function traiter(g) {
   const hote = g.hote;
@@ -239,6 +249,9 @@ async function traiter(g) {
       await new Promise((r) => setTimeout(r, 400));
     }
   }
+  // Site DEVINÉ à partir du nom d'une fiche OpenStreetMap : on ne le garde que
+  // s'il parle bien de cette entreprise (un mot distinctif du nom, ou son téléphone).
+  if (g.nomAttendu && !correspond(txt, g)) return { hote, etat: 'devine-faux' };
   if (!qc && !g.qcSur) return { hote, etat: 'hors-quebec' };
 
   CP_RE.lastIndex = 0;
