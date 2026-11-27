@@ -2450,11 +2450,13 @@ async function performanceBoites(jours) {
   const paliers = lireBoites();
   const renfort = new Map(lireRenfort().boites.map((b) => [String(b.user || '').trim().toLowerCase(), b]));
   const B = new Map();
+  const raisons = {};  // type de rebond → nombre, sur la période
+  const exemples = {}; // type → quelques phrases de serveurs, pour comprendre
   const fiche = (b) => {
     if (!B.has(b)) {
       B.set(b, {
         boite: b, categorie: renfort.has(b) ? 'renfort' : 'campagne', principaleDe: [], campagnes: new Set(),
-        quotaJour: 0, envoyesAuj: 0, envois: 0, joints: new Set(), repondants: new Set(), rebonds: 0,
+        quotaJour: 0, envoyesAuj: 0, envois: 0, joints: new Set(), repondants: new Set(), rebonds: 0, bloques: 0,
         pistes: 0, premierEnvoi: null, pause: '', jourRodage: null,
       });
     }
@@ -2483,7 +2485,10 @@ async function performanceBoites(jours) {
         if (!b) continue;
         if (s.status !== 'ok') {
           // Destinataire refusé à l'envoi : c'est un rebond, comme dans santeBoite.
-          if (dans(s.at) && DESTINATAIRE_REFUSE_RE.test(String(s.error || ''))) fiche(b).rebonds++;
+          if (dans(s.at) && DESTINATAIRE_REFUSE_RE.test(String(s.error || ''))) {
+            fiche(b).rebonds++;
+            raisons.adresse = (raisons.adresse || 0) + 1;
+          }
           continue;
         }
         const f = fiche(b);
@@ -2516,7 +2521,13 @@ async function performanceBoites(jours) {
       for (const x of bounces) {
         if (!dans(x.date)) continue;
         const b = String(x.boite || principale).trim().toLowerCase();
-        if (b) fiche(b).rebonds++;
+        if (!b) continue;
+        const f = fiche(b);
+        f.rebonds++;
+        const ty = x.type || 'nonLu'; // nonLu = rebond d'avant la lecture des raisons
+        raisons[ty] = (raisons[ty] || 0) + 1;
+        if (ty === 'bloque') f.bloques++;
+        if (x.raison && (exemples[ty] = exemples[ty] || []).length < 6 && !exemples[ty].includes(x.raison)) exemples[ty].push(x.raison);
       }
       for (const c of contacts) {
         // Piste = réponse non négative avec un numéro (à rappeler, ou déjà rappelée).
@@ -2553,27 +2564,66 @@ async function performanceBoites(jours) {
       palier: (paliers[f.boite] && paliers[f.boite].palier) || null,
       envois: f.envois, joints, reponses,
       tauxReponse: joints ? +((100 * reponses) / joints).toFixed(1) : 0,
-      rebonds: f.rebonds, tauxRebond, pistes: f.pistes,
+      rebonds: f.rebonds, bloques: f.bloques, tauxRebond, pistes: f.pistes,
       premierEnvoi: f.premierEnvoi, jourRodage: jour, etat, pause: f.pause || '',
     };
   });
   const rang = { campagne: 0, renfort: 1 };
   boites.sort((a, b) => rang[a.categorie] - rang[b.categorie] || b.envois - a.envois || a.boite.localeCompare(b.boite));
   const somme = (liste) => {
-    const t = { boites: liste.length, quotaJour: 0, envoyesAuj: 0, envois: 0, joints: 0, reponses: 0, rebonds: 0, pistes: 0 };
-    for (const b of liste) for (const k of ['quotaJour', 'envoyesAuj', 'envois', 'joints', 'reponses', 'rebonds', 'pistes']) t[k] += b[k];
+    const t = { boites: liste.length, quotaJour: 0, envoyesAuj: 0, envois: 0, joints: 0, reponses: 0, rebonds: 0, bloques: 0, pistes: 0 };
+    for (const b of liste) for (const k of ['quotaJour', 'envoyesAuj', 'envois', 'joints', 'reponses', 'rebonds', 'bloques', 'pistes']) t[k] += b[k];
     t.tauxReponse = t.joints ? +((100 * t.reponses) / t.joints).toFixed(1) : 0;
     t.tauxRebond = t.envois ? +((100 * t.rebonds) / t.envois).toFixed(1) : 0;
     return t;
   };
   return {
-    jours, boites,
+    jours, boites, raisons, exemples,
     categories: {
       campagne: somme(boites.filter((b) => b.categorie === 'campagne')),
       renfort: somme(boites.filter((b) => b.categorie === 'renfort')),
     },
     total: somme(boites),
   };
+}
+
+// ---------------------------------------------------------------------------
+//  Raison d'un rebond (27 nov. 2026). Jusqu'ici tout avis de non-remise comptait
+//  comme « adresse invalide ». Or un serveur peut aussi nous BLOQUER (réputation,
+//  politique antipourriel), avoir une boîte pleine, ou seulement prévenir d'un
+//  retard : ce n'est pas la même chose, et ça ne se corrige pas pareil.
+//  Types : 'adresse' | 'bloque' | 'plein' | 'temporaire' | 'inconnu'.
+// ---------------------------------------------------------------------------
+function raisonRebond(texte) {
+  const t = String(texte || '').replace(/\r/g, '').slice(0, 30000);
+  // Code d'état étendu (ex. 5.1.1). Les gardes évitent de piger dans une adresse IP.
+  const m =
+    t.match(/(?:status|diagnostic-code)\s*:[^\n]{0,80}?(?<![\d.])([245]\.\d{1,2}\.\d{1,3})(?![\d.])/i) ||
+    t.match(/\b[45]\d\d[ -]#?([45]\.\d{1,2}\.\d{1,3})(?![\d.])/) ||
+    t.match(/(?<![\d.])([45]\.\d{1,2}\.\d{1,3})(?![\d.])/);
+  const code = m ? m[1] : '';
+  // Phrase du serveur distant. Le 2e motif exige un vrai code SMTP suivi d'un code
+  // étendu ou d'un mot : il ne prend pas un numéro de téléphone (« 514 553-… »).
+  const d =
+    t.match(/diagnostic-code\s*:\s*([^\n]{0,300}(?:\n[ \t]+[^\n]{0,300}){0,3})/i) ||
+    t.match(/\b([45][0-5]\d[ -](?:#?\d\.\d{1,2}\.\d{1,3}\b|[A-Za-z<])[^\n]{0,280})/);
+  const raison = d
+    ? d[1].replace(/\s+/g, ' ').replace(/[a-z0-9._%+-]+@[a-z0-9.-]+/gi, '…').trim().slice(0, 180)
+    : '';
+  let type = 'inconnu';
+  if (/^4\./.test(code)) type = 'temporaire';
+  else if (/^5\.7\./.test(code)) type = 'bloque';
+  else if (code === '5.2.2') type = 'plein';
+  else if (/^5\.1\./.test(code) || code === '5.2.1' || /^5\.4\./.test(code)) type = 'adresse';
+  if (type === 'inconnu') {
+    // Pas de code parlant (ou 5.0.0 / 5.5.0) : on lit la phrase, sinon le début du message.
+    const z = (raison || t.slice(0, 3000)).toLowerCase();
+    if (/spam|block|blacklist|blocklist|reputation|policy|denied|banned|dnsbl|spamhaus|unsolicited|junk|not authorized|s3140|s3150/.test(z)) type = 'bloque';
+    else if (/user unknown|unknown user|no such user|does(n't| not) exist|invalid recipient|recipient not found|unknown recipient|mailbox not found|mailbox unavailable|no mailbox|address rejected|n'existe pas|introuvable|account.{0,20}(disabled|deactivated|inactive)|no longer (valid|available|in use)/.test(z)) type = 'adresse';
+    else if (/quota|mailbox (is )?full|pleine/.test(z)) type = 'plein';
+    else if (/delay|retard|temporar|try again|will (be )?retr/.test(z)) type = 'temporaire';
+  }
+  return { type, code, raison };
 }
 
 // ---------------------------------------------------------------------------
@@ -2604,6 +2654,11 @@ async function checkReplies(renfort) {
   const byEmail = new Map(contacts.filter((c) => c.email).map((c) => [c.email.toLowerCase(), c]));
   const seen = new Set(replies.map((r) => r.messageId).filter(Boolean));
   const seenBounce = new Set(bounces.map((b) => b.messageId).filter(Boolean));
+  // Rebonds déjà notés AVANT qu'on en lise la raison (27 nov. 2026) : on les relit
+  // petit à petit, tant que l'avis est encore dans la boîte (90 jours).
+  const sansRaison = new Map(bounces.filter((b) => b.messageId && !b.type).map((b) => [b.messageId, b]));
+  const aRelire = [];
+  const RELIRE_MAX = 60; // par passage et par boîte
   const matches = [];
   const bounceCandidates = [];
   let bounceHits = 0;
@@ -2670,6 +2725,9 @@ async function checkReplies(renfort) {
           } else if (!contact && isBounce(fromAddr, env.subject) && !seenBounce.has(messageId)) {
             seenBounce.add(messageId);
             bounceCandidates.push({ uid: msg.uid, env, messageId });
+          } else if (!contact && sansRaison.has(messageId) && aRelire.length < RELIRE_MAX) {
+            aRelire.push({ uid: msg.uid, rec: sansRaison.get(messageId) });
+            sansRaison.delete(messageId);
           }
         }
       }
@@ -2726,10 +2784,13 @@ async function checkReplies(renfort) {
       // Rebonds (mauvaises adresses) → marquer le garage « invalide »
       for (const bc of bounceCandidates) {
         let body = '';
+        let pourquoi = { type: 'inconnu', code: '', raison: '' };
         try {
           const full = await client.fetchOne(bc.uid, { source: true }, { uid: true });
           const parsed = await simpleParser(full.source);
           body = ((parsed.text || '') + ' ' + (parsed.html || '')).toLowerCase();
+          // La raison se trouve dans le texte lisible ou dans la partie « delivery-status ».
+          pourquoi = raisonRebond((parsed.text || '') + '\n' + full.source.toString('utf8'));
         } catch {
           /* illisible */
         }
@@ -2749,10 +2810,27 @@ async function checkReplies(renfort) {
             date: bc.env.date ? new Date(bc.env.date).toISOString() : new Date().toISOString(),
             messageId: bc.messageId,
             boite: renfort ? String(renfort.user).trim().toLowerCase() : undefined, // rebond reçu par une boîte de renfort
+            type: pourquoi.type, // 'adresse' | 'bloque' | 'plein' | 'temporaire' | 'inconnu'
+            code: pourquoi.code,
+            raison: pourquoi.raison,
           });
           const idx = contacts.findIndex((c) => c.id === hit.id);
           if (idx >= 0) contacts[idx].status = 'invalide';
           bounceHits++;
+        }
+      }
+      // Rattrapage : la raison des rebonds notés avant le 27 nov. 2026. On ne change
+      // RIEN d'autre (ni le contact, ni les comptes) : on ajoute seulement le pourquoi.
+      for (const r of aRelire) {
+        try {
+          const full = await client.fetchOne(r.uid, { source: true }, { uid: true });
+          const parsed = await simpleParser(full.source);
+          const pq = raisonRebond((parsed.text || '') + '\n' + full.source.toString('utf8'));
+          r.rec.type = pq.type;
+          r.rec.code = pq.code;
+          r.rec.raison = pq.raison;
+        } catch {
+          /* illisible : on réessaiera au prochain passage */
         }
       }
     } finally {

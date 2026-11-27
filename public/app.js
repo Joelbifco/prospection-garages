@@ -419,7 +419,7 @@ function renderPerfBoites() {
   const ligne = (b) => {
     const [txt, cls] = ETATS_BOITE[b.etat] || ETATS_BOITE.saine;
     const sert = b.categorie === 'renfort' ? 'Renfort' + (b.campagnes.length ? ' → ' + b.campagnes.join(', ') : '') : b.campagnes.join(', ');
-    return `<tr><td>${esc(b.boite)}</td><td><small>${esc(sert)}</small></td><td class="num">${b.envoyesAuj} / ${b.quotaJour}</td><td class="num">${b.envois}</td><td class="num">${b.joints}</td><td class="num">${b.reponses}</td><td class="num">${b.joints ? b.tauxReponse + ' %' : '—'}</td><td class="num">${b.rebonds}${b.envois ? ` <small>(${b.tauxRebond} %)</small>` : ''}</td><td class="num"><b>${b.pistes}</b></td><td><span class="pill ${cls}" title="${esc(b.pause || '')}">${txt}</span></td></tr>`;
+    return `<tr><td>${esc(b.boite)}</td><td><small>${esc(sert)}</small></td><td class="num">${b.envoyesAuj} / ${b.quotaJour}</td><td class="num">${b.envois}</td><td class="num">${b.joints}</td><td class="num">${b.reponses}</td><td class="num">${b.joints ? b.tauxReponse + ' %' : '—'}</td><td class="num">${b.rebonds}${b.envois ? ` <small>(${b.tauxRebond} %)</small>` : ''}${b.bloques ? `<br><small style="color:var(--danger)">dont ${b.bloques} bloqué(s)</small>` : ''}</td><td class="num"><b>${b.pistes}</b></td><td><span class="pill ${cls}" title="${esc(b.pause || '')}">${txt}</span></td></tr>`;
   };
   const sousTotal = (titre, t) =>
     `<tr class="res-groupe"><td colspan="2"><b>${titre}</b> — ${t.boites} boîte(s)</td><td class="num"><b>${t.envoyesAuj} / ${t.quotaJour}</b></td><td class="num"><b>${t.envois}</b></td><td class="num"><b>${t.joints}</b></td><td class="num"><b>${t.reponses}</b></td><td class="num"><b>${t.joints ? t.tauxReponse + ' %' : '—'}</b></td><td class="num"><b>${t.rebonds}</b>${t.envois ? ` <small>(${t.tauxRebond} %)</small>` : ''}</td><td class="num"><b>${t.pistes}</b></td><td></td></tr>`;
@@ -436,6 +436,19 @@ function renderPerfBoites() {
   if (perfBoitesFiltre === 'toutes' && d.boites.length) html += sousTotal('Toutes les boîtes', d.total);
   tbody.innerHTML = html || '<tr><td colspan="10" style="color:var(--muted)">Aucune boîte n’a envoyé sur la période.</td></tr>';
   $$('#res-boites-filtres button').forEach((b) => b.classList.toggle('primary', b.dataset.cat === perfBoitesFiltre));
+  // Pourquoi ça rebondit : une adresse morte et un serveur qui nous bloque ne se règlent pas pareil.
+  const r = d.raisons || {};
+  const noms = [
+    ['adresse', 'adresse inexistante'],
+    ['bloque', 'bloqué par le serveur du destinataire'],
+    ['plein', 'boîte pleine'],
+    ['temporaire', 'retard (pas un vrai rebond)'],
+    ['inconnu', 'raison illisible'],
+    ['nonLu', 'pas encore relu'],
+  ];
+  const morceaux = noms.filter(([k]) => r[k]).map(([k, nom]) => `<b>${r[k]}</b> ${nom}`);
+  const el = $('#res-boites-raisons');
+  if (el) el.innerHTML = morceaux.length ? 'Raisons des rebonds sur la période : ' + morceaux.join(' · ') : '';
 }
 async function loadPerfBoites(jours) {
   if (!$('#res-boites')) return;
