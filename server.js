@@ -1221,7 +1221,15 @@ function googleConfig() {
     Math.max(0, Number(c.plafondMensuel ?? process.env.GOOGLE_PLAFOND_MENSUEL) || 1000)
   );
   const joursRemplissage = Math.max(0, Math.round(Number(c.joursRemplissage) || 0));
-  return { plafondMensuel, joursRemplissage };
+  // campagnes : si la liste n'est pas vide, SEULES ces campagnes utilisent Google
+  // (les autres passent par OpenStreetMap). Décision de Joel, 27 nov. 2026 :
+  // la part gratuite va à l'auto de Québec et de Gatineau, que le web ne trouve pas.
+  const campagnes = Array.isArray(c.campagnes) ? c.campagnes.map(String) : [];
+  return { plafondMensuel, joursRemplissage, campagnes };
+}
+function googlePermis() {
+  const { campagnes } = googleConfig();
+  return !campagnes.length || campagnes.includes(currentCampaign());
 }
 function googleUsage() {
   const now = new Date();
@@ -1379,7 +1387,7 @@ async function searchGarages(zone, opts = {}) {
   const key = settings.googleApiKey && String(settings.googleApiKey).trim();
   const withSearch = { ...opts, search: opts.search || settings.auto?.search };
   // Google seulement s'il reste de la part gratuite du jour ; sinon OpenStreetMap.
-  if (key && googleUsage().restant > 0) return searchGaragesGoogle(zone, withSearch, key);
+  if (key && googlePermis() && googleUsage().restant > 0) return searchGaragesGoogle(zone, withSearch, key);
   return searchGaragesOSM(zone, withSearch);
 }
 
@@ -2037,7 +2045,7 @@ async function runHarvestOnce(force = false) {
     const reserveFraiche = contacts.filter((c) => c.email && c.status === 'nouveau').length;
     const seuilUrgence = Number(auto.seuilReserveUrgence) || 100;
     const aUneCle = !!(settings.googleApiKey && String(settings.googleApiKey).trim());
-    harvestUrgent = aUneCle && reserveFraiche < seuilUrgence;
+    harvestUrgent = aUneCle && googlePermis() && reserveFraiche < seuilUrgence;
     // ACCUMULATION : chaque jour, on ratisse PLUSIEURS zones et on garde TOUS les
     // courriels trouvés (pour bâtir une grande réserve), en s'arrêtant proprement
     // si Google atteint sa limite quotidienne.
@@ -3706,6 +3714,7 @@ async function handleApi(req, res, url) {
       aujourdhui: g.u.jourTotal,
       plafondMensuel: g.plafondMensuel,
       joursRemplissage: g.joursRemplissage,
+      campagnes: googleConfig().campagnes,
       partJour: g.partJour,
       restantAujourdhui: g.restant,
       estimatedUsd: +(Math.max(0, g.u.total - 1000) * PRIX).toFixed(2), // 1 000 gratuites / mois
@@ -4020,6 +4029,7 @@ async function handleApi(req, res, url) {
     const next = {
       plafondMensuel: Math.min(GOOGLE_PLAFOND_ABSOLU, Math.max(0, Math.round(Number(body.plafondMensuel ?? cur.plafondMensuel) || 0))),
       joursRemplissage: Math.max(0, Math.round(Number(body.joursRemplissage ?? cur.joursRemplissage) || 0)),
+      campagnes: Array.isArray(body.campagnes) ? body.campagnes.map(String) : cur.campagnes,
     };
     writeFileSync(GOOGLE_CONFIG_FILE, JSON.stringify(next));
     const g = googleUsage();
