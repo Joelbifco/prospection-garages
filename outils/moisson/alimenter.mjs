@@ -25,7 +25,9 @@ import { execSync } from 'node:child_process';
 
 const DIR = process.env.MOISSON_DIR || '/root/moisson';
 const DATA = process.env.PROSPECTION_DATA || '/root/prospection-garages/data';
-const CIBLE = Number(process.env.MOISSON_CIBLE) || 300; // réserve visée par campagne
+// 7 déc. 2026 (Joel : « je veux toujours beaucoup de courriels de spare ») : 300 → 1000,
+// soit environ un mois d'envois par campagne.
+const CIBLE = Number(process.env.MOISSON_CIBLE) || 1000; // réserve visée par campagne
 const MAX_NUIT = Number(process.env.MOISSON_MAX_NUIT) || 300; // ajout max par campagne et par nuit (une campagne à sec se remplit en une nuit)
 const SEC = !!process.env.SEC;
 const f = (n) => path.join(DIR, n);
@@ -83,9 +85,14 @@ for (const c of fs.readdirSync(DATA)) {
 const traites = new Set(lignes('verses.txt')); // courriels déjà versés ou écartés par ce script
 
 // 2) Candidats du moissonneur.
+// Deux passes (7 déc. 2026) : d'abord chaque campagne jusqu'à 300 (les plus à sec
+// passent avant, même avec le stock d'une autre région), ensuite jusqu'à CIBLE.
 const besoin = {};
-for (const r of Object.values(CAMPAGNE)) for (const c of Object.values(r)) besoin[c] = Math.max(0, Math.min(MAX_NUIT, CIBLE - (reserve[c] || 0)));
-if (AUTO_PARTOUT in reserve) besoin[AUTO_PARTOUT] = Math.max(0, Math.min(MAX_NUIT, CIBLE - (reserve[AUTO_PARTOUT] || 0)));
+const fixerBesoin = (palier) => {
+  for (const r of Object.values(CAMPAGNE)) for (const c of Object.values(r)) besoin[c] = Math.max(0, Math.min(MAX_NUIT, palier - (reserve[c] || 0)));
+  if (AUTO_PARTOUT in reserve) besoin[AUTO_PARTOUT] = Math.max(0, Math.min(MAX_NUIT, palier - (reserve[AUTO_PARTOUT] || 0)));
+};
+const vu = new Set(); // courriels réglés pendant cette nuit (versés ou écartés)
 const lots = {};
 const ecartes = { deja: 0, public: 0, refus: 0, sansRegion: 0, sansCampagne: 0, plein: 0, mx: 0 };
 const marquer = [];
@@ -100,13 +107,18 @@ async function recoit(dom) {
   return ok;
 }
 
-for (const l of lignes('resultats.jsonl')) {
+const candidats = lignes('resultats.jsonl');
+for (const palier of [...new Set([Math.min(300, CIBLE), CIBLE])]) {
+fixerBesoin(palier);
+ecartes.plein = 0;
+ecartes.sansRegion = 0;
+for (const l of candidats) {
   let r;
   try { r = JSON.parse(l); } catch { continue; }
   if (r.etat !== 'courriel' || !r.courriels || !r.courriels.length) continue;
   const { e, page } = r.courriels[0];
   const dom = e.split('@')[1];
-  if (traites.has(e)) continue;
+  if (traites.has(e) || vu.has(e)) continue;
   if (connus.has(e) || (!PERSO.test(e) && domaines.has(dom))) { ecartes.deja++; marquer.push(e); continue; }
   if (r.refus) { ecartes.refus++; marquer.push(e); continue; }
   if (PUBLIC.test(r.nom || '') || PUBLIC.test(r.hote || '') || PUBLIC.test(dom)) { ecartes.public++; marquer.push(e); continue; }
@@ -115,6 +127,18 @@ for (const l of lignes('resultats.jsonl')) {
   const place = (c) => c && c in reserve && (lots[c] || []).length < besoin[c];
   let camp = region ? (CAMPAGNE[region] || {})[nicheR] : '';
   if (!place(camp) && nicheR === 'auto' && place(AUTO_PARTOUT)) camp = AUTO_PARTOUT;
+  // Régions ouvertes (7 déc. 2026) : quand la campagne de sa région est pleine (ou que la
+  // région est inconnue), le contact va à la campagne de la MÊME niche d'une autre région
+  // qui a encore de la place, la plus à sec d'abord. Les modèles de courriel ne nomment
+  // aucune ville ({{nom}} seulement) : une entreprise de Montréal peut être jointe par
+  // la campagne de Gatineau sans que le message sonne faux.
+  if (!place(camp)) {
+    const autres = Object.values(CAMPAGNE)
+      .map((r) => r[nicheR])
+      .filter((c) => c && c !== camp && place(c))
+      .sort((a, b) => (reserve[a] || 0) + (lots[a] || []).length - ((reserve[b] || 0) + (lots[b] || []).length));
+    if (autres.length) camp = autres[0];
+  }
   if (!camp) { ecartes.sansRegion++; continue; } // on réessaiera si le code postal arrive plus tard
   if (!(camp in reserve)) { ecartes.sansCampagne++; continue; }
   if (!place(camp)) { ecartes.plein++; continue; } // gardé pour une autre nuit
@@ -138,6 +162,8 @@ for (const l of lignes('resultats.jsonl')) {
     addedAt: new Date().toISOString(),
   });
   marquer.push(e);
+}
+for (const e of marquer) vu.add(e);
 }
 
 const total = Object.values(lots).reduce((t, a) => t + a.length, 0);
