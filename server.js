@@ -2267,7 +2267,7 @@ function buildFunnel(contacts, sends) {
 // et ferait passer presque tout le monde pour un désabonnement (bug du 9 nov :
 // 201 faux désabonnés). premierBout coupe au début de la citation.
 function premierBout(texte) {
-  const t = String(texte || '');
+  const t = String(texte || '').normalize('NFC');
   const seps = [
     /\n\s*>/,                          // lignes citées « > »
     /\nLe\s.{0,80}a\s+écrit\s*:/i,     // « Le … a écrit : »
@@ -2284,13 +2284,23 @@ function premierBout(texte) {
 }
 // REFUS FERME (désabonnement) : opt-out explicite → verrouillé. Tokens stricts
 // (pas de « stop » nu, trop courant) pour éviter les faux positifs.
+// Élargi le 7 déc. 2026 (demande de Joel) : « Desabonement » (un seul n), « REMOVE THIS
+// EMAIL », « enlever nos coordonnées », « arrêtez de nous écrire » passaient à travers.
 const isHardOptOut = (t) =>
-  /d[ée]sabonn|retir[ez].{0,12}(moi|nous|mon courriel|mon adresse|de (votre|la) liste)|ne plus .{0,25}(écrire|contacter|recevoir|courriel|mail|message)|unsubscribe|opt[- ]?out|remove me from/i.test(premierBout(t));
+  /d[ée]sabon|retir[ez].{0,12}(moi|nous|mon courriel|mon adresse|de (votre|la) liste)|ne plus .{0,25}(écrire|contacter|recevoir|courriel|mail|message)|unsubscribe|opt[- ]?out|remove (me|my|this|our|us)\b.{0,30}(list|e-?mail|address|contact)|enlev(er|ez|e) .{0,20}(coordonn|courriel|adresse|liste)|supprim(er|ez) .{0,20}(coordonn|courriel|adresse|liste)|(arr[êe]t(er|ez)|cessez) de nous (écrire|contacter|envoyer|solliciter)/i.test(premierBout(t));
 // REFUS MOU (« non merci, pas intéressé ») : relançable plus tard.
+// Élargi le 7 déc. 2026 : « pas de véhicule », « aucun besoin », « négatif », « non applicable »,
+// « we don't use engines », « nous ne faisons pas de mécanique », « Non » tout court.
 const isSoftNo = (t) =>
-  /non,? merci|pas int[ée]ress|aucun int[ée]r[êe]t|ne .{0,25}int[ée]resse pas|not interested|no,? thank/i.test(premierBout(t));
+  /non,? merci|pas int[ée]ress|aucun int[ée]r[êe]t|ne .{0,25}int[ée]resse pas|not interested|no,? thank|aucun besoin|pas (de |le )?besoin|n.avons (pas )?besoin|besoin de rien|pas de besoins?|(pas|aucun|aucune) (de )?(v[ée]hicule|flotte|camion)|n.avons (pas|aucun) (de )?v[ée]hicule|n[ée]gatif|non applicable|pas applicable|(don.?t|do not) (use|need|have) (any |an? )?(engines?|vehicles?|trucks?|fleet|this|it)\b|ne f[ae]i?(sons|s|t) pas (de |la )?m[ée]canique|pas vraiment besoin|et non un garage|faisons affaire avec|transf[ée]r[ée] [àa] qui de droit|aucune id[ée]e|croise les doigts|not for this business|pour le moment,? non|pas pour le moment|^\s*non\s*[.!\n]|^\s*non\s*$/i.test(premierBout(t));
 // Un refus (dur OU mou) n'est pas une piste à signaler.
 const isRejection = (t) => isHardOptOut(t) || isSoftNo(t);
+// Accusés de réception de service à la clientèle et liens douteux (7 déc. 2026) : ce ne
+// sont pas des pistes (Reitmans « Acknowledgement Email - Case », « documents partagés »…).
+const estAccuseAuto = (subject, text) =>
+  /(acknowledg(e)?ment email|courriel de confirmation|nous confirmons (la )?(bonne )?r[ée]ception|bien re[çc]u votre (message|courriel|demande)|merci de nous avoir (écrit|contact[ée]s?)|nous vous r[ée]pondrons (dès|dans|le plus)|\bcase \d{5,}|demande \d{6,}|r[ée]f[ée]rence ?: ?\d{6,}|votre proposition rel[èe]ve|documents? partag[ée]s|vous a donn[ée] acc[èe]s|nous avons trouv[ée] quelques articles|ferm[ée]s? pour (les )?vacances|en vacances|vacances d.[ée]t[ée]|closed for .{0,20}holiday|en raison de la nature de votre demande|changement de courriel|adresse courriel a chang|\b(case|ticket|dossier)\s*(#|no|n°|:)?\s*\d{5,}|\s-\s\d{7,}\s*$|d[ée]lai de 24 ?(à|-) ?48|ci-joint les renseignements)/im.test(
+    `${subject || ''}\n${premierBout(text || '').slice(0, 900)}`,
+  );
 
 // ---------------------------------------------------------------------------
 //  Leads : repérer le NUMÉRO d'un garage intéressé pour qu'un humain le rappelle
@@ -2435,6 +2445,75 @@ async function rattrapageLeadsV1() {
   }
   try { await writeFile(marqueur, new Date().toISOString(), 'utf8'); } catch {}
   console.log(`  📞  Rattrapage leads : ${total} garage(s) versé(s) dans « À rappeler ».`);
+}
+
+// Nettoyage UNIQUE du 7 déc. 2026 (demande de Joel) : avec les filtres élargis
+// (isHardOptOut, isSoftNo, estAccuseAuto), on retire de « À rappeler » les contacts
+// dont AUCUNE réponse n'est une vraie piste (refus, désabonnement, accusé de réception).
+// Rien n'est effacé : l'ancienne fiche passe dans c.aRappelerRetire. Les désabonnements
+// manqués deviennent « desabonne » (jamais rétrogradé). Les accusés de réception sont
+// marqués auto (r.autoReclasse) pour ne plus compter comme des réponses.
+async function nettoyageLeadsV3() {
+  const marqueur = path.join(DATA_DIR, 'nettoyage-leads-v3.done');
+  if (existsSync(marqueur)) return;
+  const bilan = { retires: 0, desabonnes: 0, pasInteresse: 0, accuses: 0 };
+  const maintenant = new Date().toISOString();
+  for (const camp of CAMPAIGNS) {
+    try {
+      await campaignCtx.run(camp.id, async () => {
+        const [replies, contacts] = await Promise.all([load('replies'), load('contacts')]);
+        let chgR = false;
+        for (const r of replies) {
+          if (!r.auto && estAccuseAuto(r.subject, r.text)) {
+            r.auto = true;
+            r.autoReclasse = maintenant;
+            chgR = true;
+            bilan.accuses++;
+          }
+        }
+        if (chgR) await save('replies', replies);
+        if (!contacts.length) return;
+        const parContact = new Map();
+        const aRepondu = new Set(); // au moins une réponse, même automatique
+        for (const r of replies) {
+          if (!r.contactId) continue;
+          aRepondu.add(r.contactId);
+          if (r.auto) continue;
+          if (!parContact.has(r.contactId)) parContact.set(r.contactId, []);
+          parContact.get(r.contactId).push(r);
+        }
+        let chgC = false;
+        for (const c of contacts) {
+          const rs = parContact.get(c.id) || [];
+          if (rs.some((r) => isHardOptOut(r.text)) && c.segment !== 'desabonne') {
+            c.segment = 'desabonne';
+            chgC = true;
+            bilan.desabonnes++;
+          } else if (!c.segment && rs.some((r) => isSoftNo(r.text))) {
+            c.segment = 'pas-interesse';
+            chgC = true;
+            bilan.pasInteresse++;
+          }
+          // Un contact sans aucune réponse (remis à la main par « refaire ») n'est jamais retiré.
+          if (c.aRappeler && !c.rappelFait && aRepondu.has(c.id)) {
+            // une vraie piste : ni refus, ni réponse vide (seulement notre courriel cité)
+            const vraie = rs.some((r) => !isRejection(r.text || '') && premierBout(r.text || '').trim().length >= 2);
+            if (!vraie || c.segment === 'desabonne') {
+              c.aRappelerRetire = { ...c.aRappeler, le: maintenant, raison: 'refus, désabonnement ou réponse automatique (nettoyage du 7 déc. 2026)' };
+              delete c.aRappeler;
+              chgC = true;
+              bilan.retires++;
+            }
+          }
+        }
+        if (chgC) await save('contacts', contacts);
+      });
+    } catch (e) {
+      console.error(`  ⚠  Nettoyage leads ${camp.id} : ${e.message}`);
+    }
+  }
+  try { await writeFile(marqueur, JSON.stringify({ le: maintenant, ...bilan }), 'utf8'); } catch {}
+  console.log(`  🧹  Nettoyage leads v3 : ${bilan.retires} retiré(s) de « À rappeler », ${bilan.desabonnes} désabonné(s), ${bilan.pasInteresse} pas intéressé(s), ${bilan.accuses} accusé(s) de réception.`);
 }
 
 // Tous les leads « à rappeler » (pas encore rappelés), toutes campagnes confondues.
@@ -2831,7 +2910,7 @@ async function checkReplies(renfort) {
     // Sujets / corps typiques (FR + EN)
     const rx =
       /(r[ée]ponse automatique|message automatique|réponse automatisée|absence du bureau|hors du bureau|je suis (actuellement )?absent|actuellement absent|en cong[ée]|en vacances|de retour le|out of office|out-of-office|automatic reply|auto[- ]?reply|autoresponder|accus[ée] de r[ée]ception|nous avons (bien )?re[çc]u votre|votre (courriel|message|demande) a (bien )?[ée]t[ée] re[çc]u|we (have )?received your (message|email|inquiry|request)|thank you for (contacting|your (email|message)|reaching out)|this is an automated|automated (response|message)|ne pas r[ée]pondre à ce (courriel|message)|do not reply to this)/i;
-    return rx.test(s) || rx.test(t);
+    return rx.test(s) || rx.test(t) || estAccuseAuto(subject, text);
   };
 
   await client.connect();
@@ -5107,6 +5186,7 @@ setTimeout(() => reclasserSegmentsV1().catch((e) => console.error('  ⚠  Reclas
 // reclassement (pour ne jamais rappeler un refus), une seule fois, non bloquant.
 setTimeout(() => rattrapageLeadsV1().catch((e) => console.error('  ⚠  Rattrapage leads :', e.message)), 12000);
 setTimeout(() => remiseRebondsMousV1().catch((e) => console.error('  ⚠  Remise des rebonds mous :', e.message)), 16000);
+setTimeout(() => nettoyageLeadsV3().catch((e) => console.error('  ⚠  Nettoyage leads v3 :', e.message)), 20000);
 
 // Exécute une tâche pour CHAQUE campagne, chacune dans son propre contexte.
 function forEachCampaign(fn) {
