@@ -3101,9 +3101,13 @@ async function notifyPositiveReplies(settings, to, replies) {
     await transport.sendMail({
       from: fromLine,
       to,
+      // Alerte « répondable » (demande de Joel, 7 déc. 2026) : répondre à l'alerte
+      // depuis ventes@ écrit directement au client, plus à notre boîte d'envoi.
+      replyTo: r.from || undefined,
       subject: `🔥 À contacter : ${r.name || r.from}`,
       text:
         'Bonjour,\n\n' +
+        '↩️ Répondre à ce courriel écrit directement au client.\n\n' +
         'Un garage vient de répondre — piste à contacter :\n\n' +
         `Garage : ${r.name || r.from}\n` +
         `Courriel : ${r.from}\n` +
