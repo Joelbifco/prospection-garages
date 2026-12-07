@@ -54,6 +54,10 @@ function regionTel(tel) {
   if (/^(514|438|263|450|579|354)$/.test(i)) return 'mtl';
   return '';
 }
+// Types élargis (7 déc. 2026) : lus dans le nom et l'adresse du site.
+const LOURD = /excavation|d[ée]neig|terrassement|pavage|asphalt|\bvrac\b|forage|paysag|arboricult|[ée]mondage|vidange|septique|conteneur|d[ée]molition|\bgrues?\b|drainage|nivellement|gravier|agr[ée]gat|carri[èe]re|transport|camionnage|trucking|logisti|livraison|courrier|messagerie|d[ée]m[ée]nag|autobus|autocar|taxi|limousine|ambulance|navette|entreposage|freight|cargo|citerne|flotte|fleet/i;
+const A_MOTEUR = /\bgarage\b|m[ée]canique (auto|g[ée]n[ée]rale|diesel|mobile|v[ée]hicule)|\bautos?\b|automobil|\bmoto|camion|truck|diesel|pneu|\btires?\b|carross|d[ée]bossel|concession|\bvr\b|roulotte|marine|nautique|motoneige|machinerie|tracteur|[ée]quipements? (lourd|agricole)|agricole|ferme|remorqu|towing|d[ée]panneu|ferraill|recycl.{0,8}auto|lave-?auto|transmission|silencieux|alignement|petits? moteurs?|small engine|chariot|forklift/i;
+const PAS_VEHICULE = /porte|b[âa]timent|plomberie|ventilation|r[ée]frig|immobili/i;
 // « Garages » couvre l'auto partout au Québec : elle prend le surplus auto
 // (campagne régionale pleine, ou région inconnue).
 const AUTO_PARTOUT = 'garages';
@@ -123,10 +127,21 @@ for (const l of candidats) {
   if (r.refus) { ecartes.refus++; marquer.push(e); continue; }
   if (PUBLIC.test(r.nom || '') || PUBLIC.test(r.hote || '') || PUBLIC.test(dom)) { ecartes.public++; marquer.push(e); continue; }
   const region = r.region || regionDe(r.cp) || regionTel(r.tel);
-  const nicheR = r.niche || 'commerce';
+  let nicheR = r.niche || 'commerce';
+  // Seul un vrai garage (niche « auto » trouvée par le moissonneur) peut aller à la
+  // campagne Garages (partenariat d'installation).
+  const vraiGarage = nicheR === 'auto';
+  // Types élargis (7 déc. 2026, Joel : « élargis le type de compagnie ») : d'après le nom
+  // et le site, les entreprises à véhicules lourds vont au transport, les entreprises
+  // à moteurs (VR, marine, machinerie, pneus, remorquage…) à l'auto.
+  if (nicheR !== 'auto' && nicheR !== 'transport') {
+    const s = `${r.nom || ''} ${r.hote || ''}`;
+    if (LOURD.test(s)) nicheR = 'transport';
+    else if (A_MOTEUR.test(s) && !PAS_VEHICULE.test(s)) nicheR = 'auto';
+  }
   const place = (c) => c && c in reserve && (lots[c] || []).length < besoin[c];
   let camp = region ? (CAMPAGNE[region] || {})[nicheR] : '';
-  if (!place(camp) && nicheR === 'auto' && place(AUTO_PARTOUT)) camp = AUTO_PARTOUT;
+  if (!place(camp) && vraiGarage && place(AUTO_PARTOUT)) camp = AUTO_PARTOUT;
   // Régions ouvertes (7 déc. 2026) : quand la campagne de sa région est pleine (ou que la
   // région est inconnue), le contact va à la campagne de la MÊME niche d'une autre région
   // qui a encore de la place, la plus à sec d'abord. Les modèles de courriel ne nomment
@@ -138,6 +153,16 @@ for (const l of candidats) {
       .filter((c) => c && c !== camp && place(c))
       .sort((a, b) => (reserve[a] || 0) + (lots[a] || []).length - ((reserve[b] || 0) + (lots[b] || []).length));
     if (autres.length) camp = autres[0];
+  }
+  // Dernier recours : les 12 campagnes d'acheteurs envoient le même courriel (« que votre
+  // entreprise ait un véhicule ou toute une flotte »). Une campagne à sec (auto, transport)
+  // prend donc toute entreprise qui reste, la plus à sec d'abord. Jamais Garages.
+  if (!place(camp)) {
+    const toutes = Object.values(CAMPAGNE)
+      .flatMap((r) => Object.values(r))
+      .filter((c) => place(c))
+      .sort((a, b) => (reserve[a] || 0) + (lots[a] || []).length - ((reserve[b] || 0) + (lots[b] || []).length));
+    if (toutes.length) camp = toutes[0];
   }
   if (!camp) { ecartes.sansRegion++; continue; } // on réessaiera si le code postal arrive plus tard
   if (!(camp in reserve)) { ecartes.sansCampagne++; continue; }
