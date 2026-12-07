@@ -148,6 +148,12 @@ const CAMPAIGNS = [
   { id: 'gat_construction', name: '🏗️ Gatineau — Construction & métiers', noun: 'entreprise', nounPl: 'entreprises', title: 'Gatineau — Construction & métiers', businesses: true, niche: 'construction', city: 'gatineau' },
   { id: 'gat_transport', name: '🚛 Gatineau — Transport & camionnage', noun: 'entreprise', nounPl: 'entreprises', title: 'Gatineau — Transport & camionnage', businesses: true, niche: 'transport', city: 'gatineau' },
   { id: 'gat_commerce', name: '🛒 Gatineau — Commerces & restaurants', noun: 'entreprise', nounPl: 'entreprises', title: 'Gatineau — Commerces & restaurants', businesses: true, niche: 'commerce', city: 'gatineau' },
+
+  // 7 déc. 2026 (Joel : « on va commencer à en envoyer partout au Canada ») : garages
+  // partenaires hors Québec, courriels en anglais. Créée en mode « trouver seulement »
+  // (findOnly) : elle ratisse sans rien envoyer tant qu'elle n'a pas sa propre boîte
+  // et que Joel n'a pas approuvé les courriels anglais.
+  { id: 'garages_canada', name: '🍁 Canada — Garages partenaires', noun: 'garage', nounPl: 'garages', title: 'Canada — Garages partenaires' },
 ];
 const DATA_KEYS = ['settings', 'contacts', 'templates', 'sends', 'replies', 'bounces'];
 
