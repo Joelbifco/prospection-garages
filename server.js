@@ -266,7 +266,7 @@ function defaultTemplateFor(campaign) {
     subject: 'Partenariat installation moteurs — {{ville}}',
     body:
       'Bonjour,\n\n' +
-      "Je m'appelle [Ton nom] de Bifco. Nous cherchons des garages fiables dans la région de {{ville}} " +
+      "Je m'appelle Samuel Miron de Bifco. Nous cherchons des garages fiables dans la région de {{ville}} " +
       'pour installer nos moteurs auprès de nos clients.\n\n' +
       'Au plaisir,',
     updatedAt: new Date().toISOString(),
@@ -1950,7 +1950,16 @@ async function runSendOnce(force = false) {
   // même s'il est encore « nouveau » ou re-ratissé plus tard (demande de Joel, 9 nov 2026).
   const pasMicrosoft = horsMicrosoft(); // hotmail/outlook/live mis de côté (27 nov. 2026)
   const isNew = (c) => c.email && c.status === 'nouveau' && c.segment !== 'desabonne' && pasMicrosoft(c);
-  const targets = contacts.filter(isNew).slice(0, Math.max(0, remaining));
+  // Part réservée aux RELANCES (7 déc. 2026, Joel : « relancer parfois les garages qui
+  // n'ont pas répondu ») : auto.partRelances (0 à 0,8) du quota va aux relances quand il
+  // y a des contacts à relancer, même s'il reste des nouveaux. 0 = ancien comportement.
+  const partRel = Math.min(0.8, Math.max(0, Number(auto.partRelances || 0)));
+  let reserveRel = 0;
+  if (partRel > 0) {
+    const nbRel = ciblesRelances(contacts, sends, templates, auto, boite, boite).length;
+    reserveRel = Math.min(nbRel, Math.floor(remaining * partRel));
+  }
+  const targets = contacts.filter(isNew).slice(0, Math.max(0, remaining - reserveRel));
   let results = [];
   let fatal = '';
   let rejetes = 0; // adresses refusées : la faute du contact, pas de la boîte
