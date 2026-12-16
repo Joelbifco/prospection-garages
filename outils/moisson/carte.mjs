@@ -11,6 +11,7 @@
 // ============================================================================
 import fs from 'node:fs';
 import path from 'node:path';
+import { PROV, province, CP_DEBUT } from './provinces.mjs';
 
 const DIR = process.env.MOISSON_DIR || '/root/moisson';
 const f = (n) => path.join(DIR, n);
@@ -44,8 +45,10 @@ function regionDe(lat, lon) {
   return 'mtl';
 }
 
-const tuiles = [[44.9, -75], [44.9, -74], [44.9, -73], [44.9, -72], [44.9, -71]];
-for (let lat = 45; lat < 50; lat++) for (let lon = -80; lon < -64; lon++) {
+// Hors Québec : les boîtes de la province (provinces.mjs), découpées en tuiles.
+const tuiles = PROV === 'qc' ? [[44.9, -75], [44.9, -74], [44.9, -73], [44.9, -72], [44.9, -71]] : [];
+for (const [a, b, c, d, pas] of province.boites || []) for (let la = a; la < b; la += pas) for (let lo = c; lo < d; lo += pas) tuiles.push([la, lo, pas]);
+if (PROV === 'qc') for (let lat = 45; lat < 50; lat++) for (let lon = -80; lon < -64; lon++) {
   if (lat === 45 && lon < -75) continue; // Ontario
   tuiles.push([lat, lon]);
 }
@@ -55,10 +58,10 @@ let total = 0;
 let graines = 0;
 let k = 0;
 
-for (const [lat, lon] of tuiles) {
+for (const [lat, lon, pas] of tuiles) {
   const cle = lat + ',' + lon;
   if (faites.has(cle)) continue;
-  const bb = `(${lat},${lon},${lat < 45 ? 45 : lat + 1},${lon + 1})`;
+  const bb = pas ? `(${lat},${lon},${lat + pas},${lon + pas})` : `(${lat},${lon},${lat < 45 ? 45 : lat + 1},${lon + 1})`;
   const q = `[out:json][timeout:180];(nwr["website"]${bb};nwr["contact:website"]${bb};nwr["email"]${bb};nwr["contact:email"]${bb};);out tags center;`;
   let els = null;
   for (let essai = 0; essai < 10 && !els; essai++) {
@@ -78,8 +81,9 @@ for (const [lat, lon] of tuiles) {
     const nom = t.name || t.operator || t.brand || '';
     if (!nom) continue;
     const cp = (t['addr:postcode'] || '').toUpperCase().replace(/\s+/g, ' ').trim();
-    if (cp && !/^[GHJ]/.test(cp)) continue; // hors Québec
-    if (t['addr:province'] && !/^(qc|qu[ée]bec)$/i.test(t['addr:province'])) continue;
+    if (cp && !CP_DEBUT.test(cp)) continue; // hors province (les codes ZIP américains aussi)
+    if (t['addr:province'] && !province.osm.test(t['addr:province'])) continue;
+    if (PROV !== 'qc' && t['addr:state'] && !province.osm.test(t['addr:state'])) continue; // États-Unis
     let site = t.website || t['contact:website'] || '';
     const courriel = (t.email || t['contact:email'] || '').split(';')[0].trim().toLowerCase();
     if (!site && courriel && !PERSO.test(courriel) && courriel.includes('@')) site = 'https://' + courriel.split('@')[1];
@@ -91,7 +95,7 @@ for (const [lat, lon] of tuiles) {
     const la = el.lat ?? el.center?.lat;
     const lo = el.lon ?? el.center?.lon;
     const n = NICHE.find(([, test]) => test(t));
-    lignes.push(JSON.stringify({ url: 'https://' + hote, nom, ville: t['addr:city'] || '', cp, region: la && lo ? regionDe(la, lo) : undefined, niche: n ? n[0] : undefined, qcSur: /^[GHJ]/.test(cp), source: 'carte' }));
+    lignes.push(JSON.stringify({ url: 'https://' + hote, nom, ville: t['addr:city'] || '', cp, region: PROV === 'qc' && la && lo ? regionDe(la, lo) : undefined, niche: n ? n[0] : undefined, qcSur: CP_DEBUT.test(cp), source: 'carte' }));
   }
   if (lignes.length) fs.appendFileSync(f('graines.jsonl'), lignes.join('\n') + '\n');
   fs.appendFileSync(f('carte-tuiles.txt'), cle + '\n');

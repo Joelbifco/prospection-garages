@@ -153,7 +153,13 @@ const CAMPAIGNS = [
   // partenaires hors Québec, courriels en anglais. Créée en mode « trouver seulement »
   // (findOnly) : elle ratisse sans rien envoyer tant qu'elle n'a pas sa propre boîte
   // et que Joel n'a pas approuvé les courriels anglais.
-  { id: 'garages_canada', name: '🍁 Canada — Garages partenaires', noun: 'garage', nounPl: 'garages', title: 'Canada — Garages partenaires' },
+  { id: 'garages_canada', name: '🍁 Canada — Garages partenaires', noun: 'garage', nounPl: 'garages', title: 'Canada — Garages partenaires', langue: 'en' },
+
+  // 16 déc. 2026 (Joel : « une province à la fois par ordre de proximité en respectant la
+  // langue ») : acheteurs de l'Ontario, tous secteurs (le courriel est le même pour tous).
+  // Remplie par la moisson (outils/moisson, PROVINCE=on), sites en anglais seulement.
+  // Créée en « trouver seulement » : rien ne part avant l'OK de Joel sur les courriels.
+  { id: 'on_acheteurs', name: '🍁 Ontario — Acheteurs', noun: 'entreprise', nounPl: 'entreprises', title: 'Ontario — Acheteurs', businesses: true, city: 'ontario', langue: 'en' },
 ];
 const DATA_KEYS = ['settings', 'contacts', 'templates', 'sends', 'replies', 'bounces'];
 
@@ -174,6 +180,11 @@ function isBusinessCampaign(id = currentCampaign()) {
 // moteurs à des entreprises, donc des ACHETEURS.
 function typeCampagne(id = currentCampaign()) {
   return isBusinessCampaign(id) ? 'acheteur' : 'partenaire';
+}
+// Campagne dont les courriels partent en anglais (hors Québec).
+function campagneAnglaise(id = currentCampaign()) {
+  const c = CAMPAIGNS.find((x) => x.id === id);
+  return !!(c && c.langue === 'en');
 }
 // La niche (secteur) ciblée par la campagne courante, ex. 'auto', 'construction'.
 function campaignNiche(id = currentCampaign()) {
@@ -279,6 +290,37 @@ function defaultTemplateFor(campaign) {
   };
 }
 
+// Courriels de départ d'une campagne : un seul en français (les relances s'ajoutent dans
+// l'app), la série complète pour les acheteurs en anglais.
+function defaultTemplatesFor(campaign) {
+  if (!(isBusinessCampaign(campaign) && campagneAnglaise(campaign))) return [defaultTemplateFor(campaign)];
+  const t = (name, subject, body) => ({ id: randomUUID(), name, subject, body, updatedAt: new Date().toISOString() });
+  return [
+    t('Engine offer (default)', 'Engines and transmissions for {{nom}}',
+      'Hi,\n\n' +
+      'Bifco sells quality engines and transmissions, used and new, at a fair price, and we ship to Ontario.\n\n' +
+      'Whether your business runs one vehicle or a whole fleet, we can help you find the right engine or transmission, with a warranty.\n\n' +
+      'Need one now? Reply with the year, make and model, and I\'ll send you a quote.\n\n' +
+      'Best regards,'),
+    t('Relance 1 · Follow-up', 'Re: engine or transmission for {{nom}}',
+      'Hi,\n\n' +
+      'Just a quick follow-up on my last message. Do you have a vehicle that needs an engine or a transmission, now or in the near future?\n\n' +
+      'Send me the year, make and model and I\'ll prepare a quote. No obligation.\n\n' +
+      'Best regards,'),
+    t('Relance 2 · Value', 'A vehicle off the road at {{nom}}?',
+      'Hi,\n\n' +
+      'A vehicle that sits in the yard costs you money every day. Replacing the engine or the transmission often costs far less than replacing the vehicle.\n\n' +
+      'Bifco sells both, with a warranty, and ships to Ontario.\n\n' +
+      'Would you like a quote? Just reply "yes".\n\n' +
+      'Best regards,'),
+    t('Relance 3 · Door open', 'For the day you need an engine or a transmission',
+      'Hi,\n\n' +
+      'I understand this may not be the right time, and that\'s fine.\n\n' +
+      'Keep Bifco in mind: the day one of your vehicles needs an engine or a transmission, write to me and I\'ll send you a quote. No obligation.\n\n' +
+      'Best regards,'),
+  ];
+}
+
 async function ensureData() {
   if (!existsSync(DATA_DIR)) await mkdir(DATA_DIR, { recursive: true });
   migrateFlatToGarages();
@@ -293,7 +335,7 @@ async function ensureData() {
     await campaignCtx.run(camp.id, async () => {
       const tpls = await load('templates');
       if (tpls.length === 0) {
-        await save('templates', [defaultTemplateFor(camp.id)]);
+        await save('templates', defaultTemplatesFor(camp.id));
       }
     });
   }
@@ -369,6 +411,11 @@ function defaultSettingsFor(campaign) {
     s.smtp = { host: 'smtp.hostinger.com', port: 465, secure: true, user: '', pass: '' };
     s.imap = { host: 'imap.hostinger.com', port: 993 };
     s.from = { name: 'Bifco — Moteurs et Transmissions', email: '' };
+    if (c && c.langue === 'en') {
+      s.from.name = 'Bifco Engines';
+      s.signature = 'Bifco Engines\n(514) 553-7732 | www.bifco.shop';
+      s.company = '3995 Boulevard Lite, Laval, Quebec H7E 1A3';
+    }
     if (campaign === 'moteurs') {
       // Adresse d'envoi déjà connue pour Montréal Auto.
       s.smtp.user = 'moteurs@bifcobifco.com';
@@ -498,8 +545,11 @@ async function geocode(zone) {
   // Toutes nos zones sont au Québec. Sans cette précision, Nominatim renvoie
   // parfois une ville homonyme en France (Laval, Verdun, Longueuil…) et on
   // ratisse alors des entreprises françaises. On force donc le pays (Canada)
-  // et on ajoute « Québec, Canada » aux noms qui ne le précisent pas déjà.
-  const q = /(qu[ée]bec|canada)/i.test(zone) ? zone : zone + ', Québec, Canada';
+  // et on ajoute « Québec, Canada » aux noms qui ne le précisent pas déjà. Les zones des
+  // autres provinces (« Kitchener, Ontario ») gardent la leur : y coller « Québec » les
+  // rendait introuvables (bogue du 7 au 16 déc. 2026).
+  const autreProvince = /,\s*(ontario|new brunswick|nova scotia|prince edward island|newfoundland and labrador|manitoba|saskatchewan|alberta|british columbia)\s*$/i.test(zone);
+  const q = /(qu[ée]bec|canada)/i.test(zone) ? zone : zone + (autreProvince ? ', Canada' : ', Québec, Canada');
   const url =
     'https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ca&q=' +
     encodeURIComponent(q);
@@ -829,9 +879,16 @@ async function pool(items, worker, concurrency = 5) {
 //  Rendu des modèles de courriel
 // ---------------------------------------------------------------------------
 function renderTemplate(str, contact) {
+  const en = campagneAnglaise();
+  // Ville inconnue en anglais : « {{ville}} and area » deviendrait « your area and area ».
+  if (en && !contact.city) {
+    str = String(str || '')
+      .replace(/\{\{\s*ville\s*\}\} and (the surrounding )?area/g, 'your area')
+      .replace(/in and around \{\{\s*ville\s*\}\}/g, 'in your area');
+  }
   const map = {
-    nom: contact.name || 'Madame, Monsieur',
-    ville: contact.city || 'votre région',
+    nom: contact.name || (en ? 'your business' : 'Madame, Monsieur'),
+    ville: contact.city || (en ? 'your area' : 'votre région'),
     courriel: contact.email || '',
     telephone: contact.phone || '',
     adresse: contact.address || '',
@@ -844,6 +901,12 @@ function renderTemplate(str, contact) {
 function buildEmailBody(bodyText, settings) {
   const sig = settings.signature ? '\n\n' + settings.signature : '';
   const addr = settings.company ? '\n' + settings.company : '';
+  // Campagnes anglaises : le pied partait en français (vu le 16 déc. 2026).
+  if (campagneAnglaise()) {
+    return bodyText + sig +
+      '\n\n—\nYou are receiving this email because your business address is published online. ' +
+      'To stop receiving our emails, reply with "UNSUBSCRIBE".' + addr;
+  }
   const unsub =
     '\n\n—\nVous recevez ce courriel car votre garage figure dans un annuaire public. ' +
     'Pour ne plus être contacté, répondez avec « DÉSABONNEMENT ».' +
@@ -2302,7 +2365,7 @@ function premierBout(texte) {
 // Élargi le 7 déc. 2026 (demande de Joel) : « Desabonement » (un seul n), « REMOVE THIS
 // EMAIL », « enlever nos coordonnées », « arrêtez de nous écrire » passaient à travers.
 const isHardOptOut = (t) =>
-  /d[ée]sabon|retir[ez].{0,12}(moi|nous|mon courriel|mon adresse|de (votre|la) liste)|ne plus .{0,25}(écrire|contacter|recevoir|courriel|mail|message)|unsubscribe|opt[- ]?out|remove (me|my|this|our|us)\b.{0,30}(list|e-?mail|address|contact)|enlev(er|ez|e) .{0,20}(coordonn|courriel|adresse|liste)|supprim(er|ez) .{0,20}(coordonn|courriel|adresse|liste)|(arr[êe]t(er|ez)|cessez) de nous (écrire|contacter|envoyer|solliciter)/i.test(premierBout(t));
+  /d[ée]sabon|retir[ez].{0,12}(moi|nous|mon courriel|mon adresse|de (votre|la) liste)|ne plus .{0,25}(écrire|contacter|recevoir|courriel|mail|message)|unsubscribe|opt[- ]?out|stop (emailing|e-mailing|contacting|sending)|(do not|don.?t) (email|e-mail|contact) (me|us)|take (me|us) off|remove (me|my|this|our|us)\b.{0,30}(list|e-?mail|address|contact)|enlev(er|ez|e) .{0,20}(coordonn|courriel|adresse|liste)|supprim(er|ez) .{0,20}(coordonn|courriel|adresse|liste)|(arr[êe]t(er|ez)|cessez) de nous (écrire|contacter|envoyer|solliciter)/i.test(premierBout(t));
 // REFUS MOU (« non merci, pas intéressé ») : relançable plus tard.
 // Élargi le 7 déc. 2026 : « pas de véhicule », « aucun besoin », « négatif », « non applicable »,
 // « we don't use engines », « nous ne faisons pas de mécanique », « Non » tout court.
@@ -2356,6 +2419,11 @@ const REPONSE_DEMANDE_NUMERO =
   'Un conseiller de Bifco vous rappelle rapidement pour vos besoins en moteurs et transmissions — ' +
   'installation comme achat.\n\n' +
   'Au plaisir,\nL\'équipe Bifco';
+const REPONSE_DEMANDE_NUMERO_EN =
+  'Hi,\n\n' +
+  'Great, thank you for your interest! What is the best phone number to reach you? ' +
+  'A Bifco advisor will call you back about engines and transmissions.\n\n' +
+  'Best regards,\nThe Bifco team';
 
 // Reclassement UNIQUE des réponses déjà reçues (demande de Joel, 9 nov 2026) :
 // les « non merci » / désabonnements lus AVANT l'ajout du classement n'avaient pas
@@ -3085,7 +3153,7 @@ async function checkReplies(renfort) {
       if (!c || c.demandeNumeroEnvoyee || c.aRappeler || c.rappelFait) continue;
       if (c.segment === 'desabonne' || c.segment === 'pas-interesse') continue; // jamais un refus
       try {
-        await sendReplyTo(cid, REPONSE_DEMANDE_NUMERO, { sansSignature: true });
+        await sendReplyTo(cid, campagneAnglaise() ? REPONSE_DEMANDE_NUMERO_EN : REPONSE_DEMANDE_NUMERO, { sansSignature: true });
         c.demandeNumeroEnvoyee = new Date().toISOString();
         chg = true;
       } catch {
@@ -4048,6 +4116,7 @@ async function handleApi(req, res, url) {
       construction: '🏗️ Construction & métiers',
       transport: '🚛 Transport & camionnage',
       commerce: '🛒 Commerces & restaurants',
+      tous: '🍁 Tous secteurs (hors Québec)',
     };
     const parModele = {};   // nom modèle -> { envois, joints:Set, repondus }
     const parSecteur = {};  // clé niche  -> { joints, repondus, envois }
@@ -4055,7 +4124,7 @@ async function handleApi(req, res, url) {
     const rc = (m, k) => (m[k] = m[k] || { envois: 0, joints: 0, repondus: 0 });
 
     for (const c of CAMPAIGNS) {
-      const secteur = c.niche || 'garages';
+      const secteur = c.niche || (c.businesses ? 'tous' : 'garages');
       const stat = await campaignCtx.run(c.id, async () => {
         const [contacts, sends, templates] = await Promise.all([
           load('contacts'), load('sends'), load('templates'),
@@ -4623,6 +4692,8 @@ async function handleApi(req, res, url) {
       accumulateZonesPerDay: body.accumulateZonesPerDay ?? cur.accumulateZonesPerDay ?? 4,
       findOnly: body.findOnly ?? cur.findOnly ?? false,
       notifyEmail: body.notifyEmail ?? cur.notifyEmail ?? '',
+      // Part du quota réservée aux relances (0 à 0,8), voir runSendOnce.
+      partRelances: Math.min(0.8, Math.max(0, Number(body.partRelances ?? cur.partRelances ?? 0) || 0)),
     };
     await save('settings', settings);
     return sendJSON(res, 200, { ok: true });

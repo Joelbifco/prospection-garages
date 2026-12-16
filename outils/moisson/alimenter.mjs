@@ -22,6 +22,7 @@ import path from 'node:path';
 import dns from 'node:dns/promises';
 import { randomUUID } from 'node:crypto';
 import { execSync } from 'node:child_process';
+import { PROV, province } from './provinces.mjs';
 
 const DIR = process.env.MOISSON_DIR || '/root/moisson';
 const DATA = process.env.PROSPECTION_DATA || '/root/prospection-garages/data';
@@ -35,6 +36,9 @@ const f = (n) => path.join(DIR, n);
 if (fs.existsSync(f('STOP'))) { console.log('STOP présent : rien versé.'); process.exit(0); }
 
 const PUBLIC = /gouv|\bville\b|ville-|\.ville\.|municipal|\bmrc\b|c[ée]gep|csss|cisss|ciusss|commission scolaire|centre de services scolaire|paroisse|[ée]glise|fabrique|dioc[èe]se|[ée]cole|coll[èe]ge|universit|biblioth|chsld|h[ôo]pital|clsc|caisse desjardins|parti |d[ée]put[ée]|syndicat|minist[èe]re/i;
+const PUBLIC_EN = /\b(city|town|township|county|municipality|village|region) of\b|public library|\bschool\b|church|parish|ministry|\bhospital\b|universit|college|credit union|conservation authority|first nation|chamber of commerce/i;
+// Hors Québec : un vrai atelier va aux garages partenaires, tout le reste aux acheteurs.
+const GARAGE_EN = /garage|auto(motive)? ?(repair|service|centre|center|care|tech|clinic)|car (repair|care)|mechanic|muffler|transmission|brake/i;
 const PERSO = /@(gmail|hotmail|outlook|videotron|yahoo|live|bell|sympatico|icloud|msn|me|cgocable|globetrotter|telus|cooptel|xplornet|oricom|sogetel|maskatel|aol|ymail|protonmail|proton)\./;
 
 // Région de campagne d'après le code postal (même découpage que les campagnes).
@@ -93,12 +97,16 @@ const traites = new Set(lignes('verses.txt')); // courriels déjà versés ou é
 // passent avant, même avec le stock d'une autre région), ensuite jusqu'à CIBLE.
 const besoin = {};
 const fixerBesoin = (palier) => {
+  if (PROV !== 'qc') {
+    for (const c of [province.acheteurs, province.garages]) if (c in reserve) besoin[c] = Math.max(0, Math.min(MAX_NUIT, palier - reserve[c]));
+    return;
+  }
   for (const r of Object.values(CAMPAGNE)) for (const c of Object.values(r)) besoin[c] = Math.max(0, Math.min(MAX_NUIT, palier - (reserve[c] || 0)));
   if (AUTO_PARTOUT in reserve) besoin[AUTO_PARTOUT] = Math.max(0, Math.min(MAX_NUIT, palier - (reserve[AUTO_PARTOUT] || 0)));
 };
 const vu = new Set(); // courriels réglés pendant cette nuit (versés ou écartés)
 const lots = {};
-const ecartes = { deja: 0, public: 0, refus: 0, sansRegion: 0, sansCampagne: 0, plein: 0, mx: 0 };
+const ecartes = { deja: 0, public: 0, refus: 0, sansRegion: 0, sansCampagne: 0, plein: 0, mx: 0, autreLangue: 0 };
 const marquer = [];
 const mx = new Map();
 async function recoit(dom) {
@@ -116,6 +124,7 @@ for (const palier of [...new Set([Math.min(300, CIBLE), CIBLE])]) {
 fixerBesoin(palier);
 ecartes.plein = 0;
 ecartes.sansRegion = 0;
+ecartes.autreLangue = 0;
 for (const l of candidats) {
   let r;
   try { r = JSON.parse(l); } catch { continue; }
@@ -126,6 +135,12 @@ for (const l of candidats) {
   if (connus.has(e) || (!PERSO.test(e) && domaines.has(dom))) { ecartes.deja++; marquer.push(e); continue; }
   if (r.refus) { ecartes.refus++; marquer.push(e); continue; }
   if (PUBLIC.test(r.nom || '') || PUBLIC.test(r.hote || '') || PUBLIC.test(dom)) { ecartes.public++; marquer.push(e); continue; }
+  if (PROV !== 'qc') {
+    if (PUBLIC_EN.test(r.nom || '') || PUBLIC_EN.test(r.hote || '')) { ecartes.public++; marquer.push(e); continue; }
+    // Respect de la langue (Joel, 16 déc. 2026) : un site en français attend un courriel
+    // en français. On le garde dans les résultats, sans le verser dans une campagne anglaise.
+    if (r.langue !== province.langue) { ecartes.autreLangue++; continue; }
+  }
   const region = r.region || regionDe(r.cp) || regionTel(r.tel);
   let nicheR = r.niche || 'commerce';
   // Seul un vrai garage (niche « auto » trouvée par le moissonneur) peut aller à la
@@ -141,13 +156,17 @@ for (const l of candidats) {
   }
   const place = (c) => c && c in reserve && (lots[c] || []).length < besoin[c];
   let camp = region ? (CAMPAGNE[region] || {})[nicheR] : '';
-  if (!place(camp) && vraiGarage && place(AUTO_PARTOUT)) camp = AUTO_PARTOUT;
+  if (PROV !== 'qc') {
+    const garage = vraiGarage && GARAGE_EN.test(`${r.nom || ''} ${r.hote || ''}`);
+    camp = garage && place(province.garages) ? province.garages : province.acheteurs;
+  }
+  if (PROV === 'qc' && !place(camp) && vraiGarage && place(AUTO_PARTOUT)) camp = AUTO_PARTOUT;
   // Régions ouvertes (7 déc. 2026) : quand la campagne de sa région est pleine (ou que la
   // région est inconnue), le contact va à la campagne de la MÊME niche d'une autre région
   // qui a encore de la place, la plus à sec d'abord. Les modèles de courriel ne nomment
   // aucune ville ({{nom}} seulement) : une entreprise de Montréal peut être jointe par
   // la campagne de Gatineau sans que le message sonne faux.
-  if (!place(camp)) {
+  if (PROV === 'qc' && !place(camp)) {
     const autres = Object.values(CAMPAGNE)
       .map((r) => r[nicheR])
       .filter((c) => c && c !== camp && place(c))
@@ -157,7 +176,7 @@ for (const l of candidats) {
   // Dernier recours : les 12 campagnes d'acheteurs envoient le même courriel (« que votre
   // entreprise ait un véhicule ou toute une flotte »). Une campagne à sec (auto, transport)
   // prend donc toute entreprise qui reste, la plus à sec d'abord. Jamais Garages.
-  if (!place(camp)) {
+  if (PROV === 'qc' && !place(camp)) {
     const toutes = Object.values(CAMPAGNE)
       .flatMap((r) => Object.values(r))
       .filter((c) => place(c))

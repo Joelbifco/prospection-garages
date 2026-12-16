@@ -25,6 +25,7 @@
 // ============================================================================
 import fs from 'node:fs';
 import path from 'node:path';
+import { PROV, CP_RE, TEL_RE, dansProvince, langueDe } from './provinces.mjs';
 
 const DIR = process.env.MOISSON_DIR || '/root/moisson';
 const CONC = Number(process.env.MOISSON_CONC) || 6; // sites traités en parallèle
@@ -44,13 +45,11 @@ process.on('unhandledRejection', (e) => console.log('  (rejet ignoré :', String
 const PLATEFORMES =
   /(^|\.)(facebook|fb|instagram|twitter|x|linkedin|youtube|youtu|tiktok|pinterest|google|goo|gstatic|googleapis|apple|microsoft|bing|yahoo|amazon|wikipedia|wikimedia|wordpress|wix|wixsite|squarespace|shopify|myshopify|godaddy|weebly|webflow|blogspot|tumblr|medium|github|cloudflare|jquery|bootstrapcdn|fontawesome|gravatar|whatsapp|messenger|paypal|stripe|square|canva|mailchimp|hubspot|calendly|zoom|tripadvisor|yelp|pagesjaunes|yellowpages|canpages|411|indeed|jobillico|kijiji|lespac|autotrader|autohebdo|cargurus|ubereats|doordash|skipthedishes|booking|expedia|airbnb|opentable|addtoany|sharethis|bit|t|ow|adobe|vimeo|spotify|soundcloud|eventbrite|issuu|scribd|dropbox|typeform|surveymonkey|mapquest|waze|openstreetmap|w3|schema|creativecommons|archive|cira|web)\.[a-z.]+$/i;
 const PUBLIC =
-  /(^|\.)(gouv\.qc\.ca|gc\.ca|canada\.ca|quebec\.ca)$|(^|\.)(ville|mrc|municipalite|cegep|csss|ciusss|cisss|css[a-z]{2,6}|umontreal|ulaval|uqam|uqtr|uqac|uqar|uqo|usherbrooke|mcgill|concordia|hydroquebec|saaq|desjardins|bnc|rbc|td|bmo|scotiabank|cibc|banquelaurentienne)\./i;
+  /(^|\.)(gouv\.qc\.ca|gc\.ca|canada\.ca|quebec\.ca)$|(^|\.)(ville|mrc|municipalite|cegep|csss|ciusss|cisss|css[a-z]{2,6}|umontreal|ulaval|uqam|uqtr|uqac|uqar|uqo|usherbrooke|mcgill|concordia|ontario|toronto|ottawa|mississauga|brampton|hamilton|utoronto|uottawa|yorku|uwaterloo|queensu|hydroone|hydroquebec|saaq|desjardins|bnc|rbc|td|bmo|scotiabank|cibc|banquelaurentienne)\./i;
 const TLD_OK = /\.(ca|com|net|org|quebec|info|biz|co)$/i;
 
-// --- Reconnaître le Québec ---------------------------------------------------
-const CP_RE = /\b([GHJ]\d[ABCEGHJ-NPRSTV-Z])[ -]?(\d[ABCEGHJ-NPRSTV-Z]\d)\b/g;
-const TEL_RE = /(?:\(|\b)(418|438|450|514|579|581|819|873|367|263|354|468)\)?[ .\-]\d{3}[ .\-]\d{4}\b/;
-const REFUS = /(pas de sollicitation|aucune sollicitation|sollicitation interdite|no solicit|ne pas solliciter|sans sollicitation)/i;
+// --- Reconnaître la province : voir provinces.mjs (PROVINCE=qc par défaut) ------
+const REFUS = /(pas de sollicitation|aucune sollicitation|sollicitation interdite|no solicit|do not solicit|no unsolicited|ne pas solliciter|sans sollicitation)/i;
 
 // --- Courriels ---------------------------------------------------------------
 const EMAIL_RE = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
@@ -182,10 +181,15 @@ const NICHES = {
   transport: /camionnage|transport de|transporteur|d[ée]m[ée]nagement|livraison|logistique|autobus|autocar|taxi|messagerie|entreposage|location de camions|flotte|exp[ée]dition|vrac/gi,
   construction: /construction|r[ée]novation|toiture|couvreur|plomberie|plombier|[ée]lectricien|entrepreneur|excavation|terrassement|paysag|d[ée]neigement|b[ée]ton|ma[çc]onnerie|pavage|asphalte|menuiserie|chauffage|climatisation|ventilation|isolation|fondation|forage|puits art[ée]sien|fosses? septiques?|arboricult|[ée]mondage|cl[ôo]ture/gi,
 };
+const NICHES_EN = {
+  auto: /auto(motive)? (repair|service|body|glass|parts|care)|car (repair|wash|dealer)|mechanics?\b|garage|\btires?\b|collision|body shop|dealership|used (cars|vehicles)|transmissions?|mufflers?|oil change|brakes|towing|roadside/gi,
+  transport: /trucking|transport(ation)?|freight|logistics|movers|moving company|courier|delivery service|school bus|coach|limousine|taxi|warehous|storage|fleet|haulage|dispatch/gi,
+  construction: /construction|renovation|roofing|plumb(er|ing)|electric(ian|al contractor)|general contractor|excavat|landscap|snow removal|concrete|masonry|paving|asphalt|carpentry|heating|cooling|hvac|insulation|foundation|drilling|septic|tree service|fencing/gi,
+};
 function niche(txt) {
   let best = 'commerce';
   let max = 1; // au moins 2 mentions pour quitter « commerce »
-  for (const [k, re] of Object.entries(NICHES)) {
+  for (const [k, re] of Object.entries(PROV === 'qc' ? NICHES : NICHES_EN)) {
     const n = (txt.match(re) || []).length;
     if (n > max) { max = n; best = k; }
   }
@@ -225,8 +229,7 @@ async function traiter(g) {
   const pages = [{ url: acc.url, html: acc.html }];
   let trouves = courriels(acc.html, hoteFinal).map((e) => ({ e, page: acc.url }));
   let txt = texteBrut(acc.html);
-  let qc = CP_RE.test(txt) || TEL_RE.test(txt);
-  CP_RE.lastIndex = 0;
+  let qc = dansProvince(txt); // « qc » = dans la province demandée
 
   // Pages « contact » : si pas de courriel, ou pas encore sûr que c'est au Québec.
   if (!trouves.length || !qc) {
@@ -243,7 +246,7 @@ async function traiter(g) {
       pages.push({ url: p.url, html: p.html });
       const t2 = texteBrut(p.html);
       txt += ' ' + t2;
-      if (!qc) { qc = CP_RE.test(t2) || TEL_RE.test(t2); CP_RE.lastIndex = 0; }
+      if (!qc) qc = dansProvince(PROV === 'qc' ? t2 : txt);
       for (const e of courriels(p.html, hoteFinal)) if (!trouves.some((x) => x.e === e)) trouves.push({ e, page: p.url });
       if (trouves.length && qc) break;
       await new Promise((r) => setTimeout(r, 400));
@@ -269,6 +272,7 @@ async function traiter(g) {
     niche: g.niche || niche(txt.slice(0, 20000)),
     region: g.region || undefined, // mtl / qc / gat quand la graine le sait déjà (carte)
     refus: REFUS.test(txt) || undefined,
+    langue: PROV === 'qc' ? undefined : langueDe(txt, acc.html), // hors Québec : on écrit dans la langue du site
     source: g.source || 'liens',
     prof: g.prof || 0,
     le: new Date().toISOString().slice(0, 10),
