@@ -4,7 +4,7 @@ const D = process.argv[3];
 const J = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
 const W = (p, o) => fs.writeFileSync(p, JSON.stringify(o));
 const auj = new Date(); const jour = (d) => new Date(d).toDateString() === auj.toDateString();
-const camps = fs.readdirSync(D).filter((c) => fs.existsSync(path.join(D, c, 'contacts.json')) && fs.statSync(path.join(D, c)).isDirectory());
+const camps = !D ? [] : fs.readdirSync(D).filter((c) => fs.existsSync(path.join(D, c, 'contacts.json')) && fs.statSync(path.join(D, c)).isDirectory());
 if (process.argv[2] === 'prep') {
   for (const c of camps) {
     const ps = path.join(D, c, 'settings.json'); const s = J(ps); if (!s) continue;
