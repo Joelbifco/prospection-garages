@@ -1690,7 +1690,7 @@ function isRecipientRejected(e) {
   return !isFatalSmtpError(e) && DESTINATAIRE_REFUSE_RE.test(m);
 }
 
-async function deliverToContacts(settings, tpl, targets, sends, contacts) {
+async function deliverToContacts(settings, tpl, targets, sends, contacts, reprise = false) {
   const transport = makeTransport(settings);
   const fromLine = settings.from.name
     ? `"${settings.from.name}" <${settings.from.email}>`
@@ -1701,6 +1701,8 @@ async function deliverToContacts(settings, tpl, targets, sends, contacts) {
   const alreadySent = new Set(
     sends
       .filter((s) => s.status === 'ok' && s.templateId === tpl.id && s.contactId)
+      // Re-relance voulue : le même modèle peut resservir après RERELANCE_JOURS.
+      .filter((s) => !reprise || Date.now() - new Date(s.at).getTime() < RERELANCE_JOURS * 86400000)
       .map((s) => s.contactId)
   );
 
@@ -1815,22 +1817,21 @@ async function deliverToContacts(settings, tpl, targets, sends, contacts) {
 let autoBusy = false;
 
 // --- Phase 1 : ENVOI du lot quotidien (nouveaux + relances) ----------------
-// Part du quota réservée aux relances : le réglage de la campagne (auto.partRelances),
-// et au moins 60 % quand elle est presque à sec de contacts neufs (18 déc. 2026, Joel :
-// « quand la moisson est faible », on envoie des relances). 0 = pas de part réservée.
-const RESERVE_FAIBLE = 300;
-function partRelancesDuJour(auto, nbNeufs) {
-  const p = Math.min(0.8, Math.max(0, Number(auto.partRelances || 0)));
-  return p > 0 && nbNeufs < RESERVE_FAIBLE ? Math.max(p, 0.6) : p;
-}
+// RE-RELANCES (18 déc. 2026, Joel : les jours sans contact neuf, « relance ceux qui ont
+// déjà été relancés avec un courriel de relance »). Un contact qui a fini sa série de
+// relances en reçoit une autre, seulement quand il ne reste AUCUN contact neuf, après
+// 30 jours de silence au moins, et jamais plus de 6 relances en tout (les plaintes de
+// pourriel feraient bloquer les boîtes).
+const RERELANCE_JOURS = 30;
+const RELANCES_MAX = 6;
 
 // Contacts à relancer, les plus anciens d'abord. Avec `boite`, seulement ceux
 // dont le DERNIER courriel est parti de cette boîte (une relance vient toujours
-// du même expéditeur que le premier courriel).
-function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
+// du même expéditeur que le premier courriel). `reprises` = re-relances seulement.
+function ciblesRelances(contacts, sends, templates, auto, boite, principale, reprises = false) {
   const relTpls = templates.filter((t) => /relance/i.test(t.name || ''));
   if (!relTpls.length) return [];
-  const delaiMs = Math.max(0, Number(auto.relanceDelaiJours ?? 3)) * 86400000;
+  const delaiMs = (reprises ? RERELANCE_JOURS : Math.max(0, Number(auto.relanceDelaiJours ?? 3))) * 86400000;
   const now = Date.now();
   const finis = new Set(['nouveau', 'répondu', 'invalide', 'partenaire']);
   const pasMicrosoft = horsMicrosoft();
@@ -1847,9 +1848,16 @@ function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
     if (!pasMicrosoft(c)) continue; // hotmail/outlook/live mis de côté
     const envois = parContact.get(c.id) || [];
     const nb = envois.length;
-    if (nb < 1 || nb > relTpls.length) continue; // 0 = pas contacté ; trop = relances finies
-    const relTpl = relTpls[nb - 1]; // 1 courriel reçu → 1re relance, etc.
-    if (!relTpl || envois.some((s) => s.templateId === relTpl.id)) continue;
+    if (nb < 1) continue; // pas contacté
+    let relTpl;
+    if (reprises) {
+      if (nb <= relTpls.length || nb > RELANCES_MAX) continue; // série pas finie, ou maximum atteint
+      relTpl = relTpls[(nb - 1) % relTpls.length]; // la série recommence au premier modèle
+    } else {
+      if (nb > relTpls.length) continue; // relances finies
+      relTpl = relTpls[nb - 1]; // 1 courriel reçu → 1re relance, etc.
+      if (!relTpl || envois.some((s) => s.templateId === relTpl.id)) continue;
+    }
     let der = envois[0];
     for (const s of envois) if (new Date(s.at).getTime() > new Date(der.at).getTime()) der = s;
     const dernier = new Date(der.at).getTime();
@@ -1865,7 +1873,7 @@ function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
 // (mode « relances ») les relances des contacts qu'elle a elle-même joints.
 // Mêmes modèles, même signature, mêmes vérifications que la boîte principale ;
 // seuls l'expéditeur et le compte SMTP changent.
-async function envoyerParRenfort(b, max, relancesSeulement = false) {
+async function envoyerParRenfort(b, max, relancesSeulement = false, reprises = false) {
   const settings = await load('settings');
   const auto = settings.auto || {};
   const templates = await load('templates');
@@ -1893,13 +1901,13 @@ async function envoyerParRenfort(b, max, relancesSeulement = false) {
     }
   } else {
     const parTpl = new Map();
-    for (const x of ciblesRelances(contacts, sends, templates, auto, user, principale).slice(0, max)) {
+    for (const x of ciblesRelances(contacts, sends, templates, auto, user, principale, reprises).slice(0, max)) {
       if (!parTpl.has(x.relTpl.id)) parTpl.set(x.relTpl.id, { tpl: x.relTpl, cs: [] });
       parTpl.get(x.relTpl.id).cs.push(x.c);
     }
     for (const grp of parTpl.values()) {
       touche = true;
-      const out = await deliverToContacts(sb, grp.tpl, grp.cs, sends, contacts);
+      const out = await deliverToContacts(sb, grp.tpl, grp.cs, sends, contacts, reprises);
       ok += out.results.filter((r) => r.status === 'ok').length;
       tentes += out.results.length - (out.rejetes || 0);
       if (out.fatal) { fatal = out.fatal; break; }
@@ -1936,23 +1944,7 @@ async function runRenfortOnce() {
     const user = String(b.user).trim().toLowerCase();
     let reste = Math.max(0, capRenfort(b) - (await envoyesAujParBoite(user, null)));
     let envoyes = 0, relances = 0, fatal = '';
-    // D'abord la part des relances (18 déc. 2026) : avant, ces boîtes n'en faisaient
-    // aucune tant qu'il restait un seul contact neuf dans une campagne.
-    const quotaJour = reste;
-    for (const c of enMarche) {
-      if (reste <= 0 || fatal) break;
-      const part = await campaignCtx.run(c.id, async () => {
-        const a = (await load('settings')).auto || {};
-        const neufs = (await load('contacts')).filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').filter(horsMicrosoft()).length;
-        return partRelancesDuJour(a, neufs);
-      });
-      const max = Math.min(reste, Math.floor(quotaJour * part) - relances);
-      if (max <= 0) continue;
-      const r = await campaignCtx.run(c.id, () => envoyerParRenfort(b, max, true));
-      relances += r.ok;
-      reste -= r.ok;
-      fatal = r.fatal || '';
-    }
+    let aSec = false; // plus un seul contact neuf dans les campagnes en marche
     for (let tour = 0; tour < 3 && reste > 0 && !fatal; tour++) {
       let cible = null;
       for (const c of enMarche) {
@@ -1960,19 +1952,22 @@ async function runRenfortOnce() {
         const n = cs.filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').filter(horsMicrosoft()).length;
         if (n > 0 && (!cible || n > cible.n)) cible = { c, n };
       }
-      if (!cible) break;
+      if (!cible) { aSec = true; break; }
       const r = await campaignCtx.run(cible.c.id, () => envoyerParRenfort(b, reste));
       envoyes += r.ok;
       reste -= r.ok;
       fatal = r.fatal || '';
       if (!r.tentes) break; // rien d'envoyable dans cette campagne (adresses écartées) : on n'insiste pas
     }
-    for (const c of enMarche) {
-      if (reste <= 0 || fatal) break;
-      const r = await campaignCtx.run(c.id, () => envoyerParRenfort(b, reste, true));
-      relances += r.ok;
-      reste -= r.ok;
-      fatal = r.fatal || '';
+    // Relances normales partout d'abord ; puis, à sec seulement, les re-relances.
+    for (const reprises of aSec ? [false, true] : [false]) {
+      for (const c of enMarche) {
+        if (reste <= 0 || fatal) break;
+        const r = await campaignCtx.run(c.id, () => envoyerParRenfort(b, reste, true, reprises));
+        relances += r.ok;
+        reste -= r.ok;
+        fatal = r.fatal || '';
+      }
     }
     const champs = { dernierLot: todayStr(), dernierResultat: { le: todayStr(), envoyes, relances } };
     if (fatal) {
@@ -2049,7 +2044,7 @@ async function runSendOnce(force = false) {
   // Part réservée aux RELANCES (7 déc. 2026, Joel : « relancer parfois les garages qui
   // n'ont pas répondu ») : auto.partRelances (0 à 0,8) du quota va aux relances quand il
   // y a des contacts à relancer, même s'il reste des nouveaux. 0 = ancien comportement.
-  const partRel = partRelancesDuJour(auto, contacts.filter(isNew).length);
+  const partRel = Math.min(0.8, Math.max(0, Number(auto.partRelances || 0)));
   let reserveRel = 0;
   if (partRel > 0) {
     const nbRel = ciblesRelances(contacts, sends, templates, auto, boite, boite).length;
@@ -2082,14 +2077,19 @@ async function runSendOnce(force = false) {
       // Seulement les contacts que la boîte PRINCIPALE a joints : ceux d'une boîte
       // de renfort sont relancés par elle (même expéditeur du début à la fin).
       const cibles = ciblesRelances(contacts, sends, templates, auto, boite, boite);
+      // Plus aucun contact neuf : on complète avec ceux qui ont fini leur série.
+      if (cibles.length < resteQuota && !contacts.some(isNew)) {
+        for (const x of ciblesRelances(contacts, sends, templates, auto, boite, boite, true)) cibles.push({ ...x, reprise: true });
+      }
       const parTpl = new Map();
       for (const x of cibles.slice(0, resteQuota)) {
-        if (!parTpl.has(x.relTpl.id)) parTpl.set(x.relTpl.id, { tpl: x.relTpl, cs: [] });
-        parTpl.get(x.relTpl.id).cs.push(x.c);
+        const cle = x.relTpl.id + (x.reprise ? '|reprise' : '');
+        if (!parTpl.has(cle)) parTpl.set(cle, { tpl: x.relTpl, cs: [], reprise: !!x.reprise });
+        parTpl.get(cle).cs.push(x.c);
       }
       for (const grp of parTpl.values()) {
         relancesTentes += grp.cs.length;
-        const out = await deliverToContacts(settings, grp.tpl, grp.cs, sends, contacts);
+        const out = await deliverToContacts(settings, grp.tpl, grp.cs, sends, contacts, grp.reprise);
         relancesOk += out.results.filter((r) => r.status === 'ok').length;
         rejetes += out.rejetes || 0;
         ecarteesMv += out.skippedMv || 0;

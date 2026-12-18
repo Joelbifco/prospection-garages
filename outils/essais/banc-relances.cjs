@@ -13,6 +13,7 @@ if (process.argv[2] === 'prep') {
     s.sendDelayMs = 0; s.auto = { ...(s.auto || {}), lastSendDate: '', harvestOff: true, notifyEmail: '' };
     W(ps, s);
     const pe = path.join(D, c, 'sends.json'); const e = J(pe) || []; W(pe, e.filter((x) => !jour(x.at)));
+    if (process.argv[4] === 'asec') { const pc = path.join(D, c, 'contacts.json'); const k = J(pc) || []; for (const x of k) if (x.status === 'nouveau') x.status = 'invalide'; W(pc, k); }
   }
   const pr = path.join(D, 'boites-renfort.json'); const r = J(pr);
   for (const b of r.boites) { b.host = '127.0.0.1'; b.port = 2525; b.secure = false; b.pass = 'x'; b.dernierLot = ''; b.imapHost = '127.0.0.1'; }
@@ -27,7 +28,7 @@ if (process.argv[2] === 'prep') {
     k.on('error', () => {});
   }).listen(2525, '127.0.0.1');
 } else {
-  let refus = 0, memeModele = 0, mauvaiseBoite = 0, trop = 0;
+  let refus = 0, memeModele = 0, mauvaiseBoite = 0, trop = 0, reRelances = 0, plusDe7 = 0;
   for (const c of camps) {
     const C = new Map((J(path.join(D, c, 'contacts.json')) || []).map((x) => [x.id, x])); const S = J(path.join(D, c, 'sends.json')) || [];
     const T = new Map((J(path.join(D, c, 'templates.json')) || []).map((t) => [t.id, t.name]));
@@ -37,12 +38,13 @@ if (process.argv[2] === 'prep') {
       if (jour(x.at)) { if (x.status !== 'ok') { n.erreur++; continue; } const rel = /relance/i.test(T.get(x.templateId) || ''); const ren = x.boite && x.boite !== pri;
         n[(ren ? 'ren' : 'pri') + (rel ? 'Rel' : 'Neuf')]++; const k = C.get(x.contactId) || {};
         if (['desabonne', 'pas-interesse'].includes(k.segment) || k.status === 'répondu') refus++;
-        if (p.some((y) => y.templateId === x.templateId)) memeModele++;
+        if (p.some((y) => y.templateId === x.templateId)) { reRelances++; if (p.some((y) => new Date(x.at) - new Date(y.at) < 30 * 864e5)) memeModele++; }
+        if (p.length >= 7) plusDe7++;
         if (p.some((y) => jour(y.at))) trop++;
         if (rel && p.length && (p[p.length - 1].boite || pri) !== x.boite) mauvaiseBoite++; }
       if (x.status === 'ok') { p.push(x); par.set(x.contactId, p); } }
     console.log(c, JSON.stringify(n));
   }
-  console.log('refus', refus, 'memeModele', memeModele, 'deuxFoisLeMemeJour', trop, 'mauvaiseBoite', mauvaiseBoite);
+  console.log('re-relances', reRelances, '| doivent tous être 0 → refus', refus, 'moinsDe30j', memeModele, 'plusDe7courriels', plusDe7, 'deuxFoisLeMemeJour', trop, 'mauvaiseBoite', mauvaiseBoite);
   const r = J(path.join(D, 'boites-renfort.json')); console.log(r.boites.map((b) => b.dernierResultat && (b.dernierResultat.envoyes + '+' + b.dernierResultat.relances) + (b.pause ? 'PAUSE' : '')).join(' '));
 }

@@ -14,10 +14,8 @@ git fetch -q origin ontario
 git worktree add -q --detach "$E" FETCH_HEAD
 cd "$E"
 node --check server.js && echo "syntaxe ok"
-rm -rf data node_modules
+rm -rf node_modules
 ln -s "$R/node_modules" node_modules
-cp -a "$R/data" data
-node outils/essais/banc-relances.cjs prep "$E/data"
 cat > /root/essai-relances-ns.sh <<'FIN'
 ip link set lo up
 cd /root/essai-relances
@@ -25,7 +23,11 @@ node outils/essais/banc-relances.cjs smtp & P=$!
 PORT=3999 PROSPECTION_MAJ_AUTO=0 timeout 240 node server.js > /root/essai-relances.log 2>&1
 kill $P
 FIN
-echo "essai en cours (4 minutes)..."
-unshare -n bash /root/essai-relances-ns.sh || true
-node outils/essais/banc-relances.cjs bilan "$E/data"
+for cas in normal asec; do
+  echo "=== cas : $cas (4 minutes)"
+  rm -rf data; cp -a "$R/data" data
+  node outils/essais/banc-relances.cjs prep "$E/data" "$cas"
+  unshare -n bash /root/essai-relances-ns.sh || true
+  node outils/essais/banc-relances.cjs bilan "$E/data"
+done
 echo "essai fini"
