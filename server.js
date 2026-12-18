@@ -1815,6 +1815,15 @@ async function deliverToContacts(settings, tpl, targets, sends, contacts) {
 let autoBusy = false;
 
 // --- Phase 1 : ENVOI du lot quotidien (nouveaux + relances) ----------------
+// Part du quota réservée aux relances : le réglage de la campagne (auto.partRelances),
+// et au moins 60 % quand elle est presque à sec de contacts neufs (18 déc. 2026, Joel :
+// « quand la moisson est faible », on envoie des relances). 0 = pas de part réservée.
+const RESERVE_FAIBLE = 300;
+function partRelancesDuJour(auto, nbNeufs) {
+  const p = Math.min(0.8, Math.max(0, Number(auto.partRelances || 0)));
+  return p > 0 && nbNeufs < RESERVE_FAIBLE ? Math.max(p, 0.6) : p;
+}
+
 // Contacts à relancer, les plus anciens d'abord. Avec `boite`, seulement ceux
 // dont le DERNIER courriel est parti de cette boîte (une relance vient toujours
 // du même expéditeur que le premier courriel).
@@ -1834,6 +1843,7 @@ function ciblesRelances(contacts, sends, templates, auto, boite, principale) {
   const cibles = [];
   for (const c of contacts) {
     if (!c.email || finis.has(c.status)) continue; // pas contacté, ou terminé
+    if (c.segment === 'desabonne' || c.segment === 'pas-interesse') continue; // jamais un refus
     if (!pasMicrosoft(c)) continue; // hotmail/outlook/live mis de côté
     const envois = parContact.get(c.id) || [];
     const nb = envois.length;
@@ -1926,6 +1936,23 @@ async function runRenfortOnce() {
     const user = String(b.user).trim().toLowerCase();
     let reste = Math.max(0, capRenfort(b) - (await envoyesAujParBoite(user, null)));
     let envoyes = 0, relances = 0, fatal = '';
+    // D'abord la part des relances (18 déc. 2026) : avant, ces boîtes n'en faisaient
+    // aucune tant qu'il restait un seul contact neuf dans une campagne.
+    const quotaJour = reste;
+    for (const c of enMarche) {
+      if (reste <= 0 || fatal) break;
+      const part = await campaignCtx.run(c.id, async () => {
+        const a = (await load('settings')).auto || {};
+        const neufs = (await load('contacts')).filter((x) => x.email && x.status === 'nouveau' && x.segment !== 'desabonne').filter(horsMicrosoft()).length;
+        return partRelancesDuJour(a, neufs);
+      });
+      const max = Math.min(reste, Math.floor(quotaJour * part) - relances);
+      if (max <= 0) continue;
+      const r = await campaignCtx.run(c.id, () => envoyerParRenfort(b, max, true));
+      relances += r.ok;
+      reste -= r.ok;
+      fatal = r.fatal || '';
+    }
     for (let tour = 0; tour < 3 && reste > 0 && !fatal; tour++) {
       let cible = null;
       for (const c of enMarche) {
@@ -2022,7 +2049,7 @@ async function runSendOnce(force = false) {
   // Part réservée aux RELANCES (7 déc. 2026, Joel : « relancer parfois les garages qui
   // n'ont pas répondu ») : auto.partRelances (0 à 0,8) du quota va aux relances quand il
   // y a des contacts à relancer, même s'il reste des nouveaux. 0 = ancien comportement.
-  const partRel = Math.min(0.8, Math.max(0, Number(auto.partRelances || 0)));
+  const partRel = partRelancesDuJour(auto, contacts.filter(isNew).length);
   let reserveRel = 0;
   if (partRel > 0) {
     const nbRel = ciblesRelances(contacts, sends, templates, auto, boite, boite).length;
